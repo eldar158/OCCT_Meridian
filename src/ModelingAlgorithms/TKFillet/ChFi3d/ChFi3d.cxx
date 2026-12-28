@@ -229,6 +229,28 @@ bool ChFi3d::IsTangentFaces(const TopoDS_Edge&  theEdge,
     return false;
   }
 
+  int aNbNotDone = 0;
+  const auto isSampleAccepted = [&](const double theParameter) {
+    LocalAnalysis_SurfaceContinuity
+      aCont(aC2d1, aC2d2, theParameter, aSurf1, aSurf2, theOrder, 0.001, TolC0, 0.1, 0.1, 0.1);
+    if (!aCont.IsDone())
+    {
+      if (theOrder != GeomAbs_C2 || aCont.StatusError() != LocalAnalysis_NullSecondDerivative)
+      {
+        ++aNbNotDone;
+      }
+      return true;
+    }
+    return theOrder == GeomAbs_G1 ? aCont.IsG1() : aCont.IsG2();
+  };
+
+  // The first sample does not depend on the sample count. Reject sharp edges before
+  // constructing the topology tools, which scan the boundaries of both faces.
+  if (!isSampleAccepted(aFirst))
+  {
+    return false;
+  }
+
   // Computation of the number of samples on the edge.
   BRepAdaptor_Surface                   aBAS1(theFace1);
   BRepAdaptor_Surface                   aBAS2(theFace2);
@@ -240,45 +262,17 @@ bool ChFi3d::IsTangentFaces(const TopoDS_Edge&  theEdge,
   int                                   aNbSamples2 = aTool2->NbSamples();
   int                                   aNbSamples  = std::max(aNbSamples1, aNbSamples2);
 
-  // Computation of the continuity.
-  double aPar;
-  double aDelta = (aLast - aFirst) / (aNbSamples - 1);
-  int    i, nbNotDone = 0;
-
-  for (i = 1, aPar = aFirst; i <= aNbSamples; i++, aPar += aDelta)
+  const double aDelta = (aLast - aFirst) / (aNbSamples - 1);
+  double       aPar   = aFirst + aDelta;
+  for (int i = 2; i <= aNbSamples; ++i, aPar += aDelta)
   {
-    if (i == aNbSamples)
-    {
-      aPar = aLast;
-    }
-
-    LocalAnalysis_SurfaceContinuity
-      aCont(aC2d1, aC2d2, aPar, aSurf1, aSurf2, theOrder, 0.001, TolC0, 0.1, 0.1, 0.1);
-    if (!aCont.IsDone())
-    {
-      if (theOrder == GeomAbs_C2 && aCont.StatusError() == LocalAnalysis_NullSecondDerivative)
-      {
-        continue;
-      }
-
-      nbNotDone++;
-      continue;
-    }
-
-    if (theOrder == GeomAbs_G1)
-    {
-      if (!aCont.IsG1())
-      {
-        return false;
-      }
-    }
-    else if (!aCont.IsG2())
+    if (!isSampleAccepted(i == aNbSamples ? aLast : aPar))
     {
       return false;
     }
   }
 
-  if (nbNotDone == aNbSamples)
+  if (aNbNotDone == aNbSamples)
   {
     return false;
   }
