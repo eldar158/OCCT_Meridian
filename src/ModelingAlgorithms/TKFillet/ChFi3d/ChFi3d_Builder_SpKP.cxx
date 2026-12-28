@@ -44,6 +44,7 @@
 #include <HatchGen_PointOnElement.hxx>
 #include <HatchGen_PointOnHatching.hxx>
 #include <Precision.hxx>
+#include <Standard_ConstructionError.hxx>
 #include <Standard_NotImplemented.hxx>
 #include <NCollection_Array1.hxx>
 #include <NCollection_Sequence.hxx>
@@ -768,7 +769,21 @@ bool ChFi3d_Builder::SplitKPart(const occ::handle<ChFiDS_SurfData>&             
   // Cutting of tangency lines (hatching).
   Geom2dHatch_Intersector   Inter(pitol, pitol);
   Geom2dHatch_Hatcher       H1(Inter, tol2d, tolapp3d), H2(Inter, tol2d, tolapp3d);
-  int                       ie;
+
+  // An edge without a pcurve still has a BRepAdaptor_Curve2d. Omitting that edge
+  // would open the trimming contour, so fail the stripe before intersecting it.
+  const auto addBoundary = [](Geom2dHatch_Hatcher&                  theHatcher,
+                              const occ::handle<Adaptor2d_Curve2d>& theBoundary) {
+    const auto aCurve = occ::down_cast<Geom2dAdaptor_Curve>(theBoundary);
+    if (aCurve.IsNull() || !aCurve->IsInitialized())
+    {
+      throw Standard_ConstructionError("ChFi3d_Builder::SplitKPart: missing boundary pcurve");
+    }
+    const auto anEdge        = occ::down_cast<BRepAdaptor_Curve2d>(theBoundary);
+    const auto anOrientation = anEdge.IsNull() ? TopAbs_FORWARD : anEdge->Edge().Orientation();
+    return theHatcher.AddElement(*aCurve, anOrientation);
+  };
+
   occ::handle<Geom2d_Curve> C1 = Data->InterferenceOnS1().PCurveOnFace();
   Geom2dAdaptor_Curve       ll1;
   if (!C1.IsNull())
@@ -776,17 +791,8 @@ bool ChFi3d_Builder::SplitKPart(const occ::handle<ChFiDS_SurfData>&             
     ll1.Load(C1);
     for (I1->Init(); I1->More(); I1->Next())
     {
-      occ::handle<BRepAdaptor_Curve2d> Bc = occ::down_cast<BRepAdaptor_Curve2d>(I1->Value());
-      occ::handle<Geom2dAdaptor_Curve> Gc = occ::down_cast<Geom2dAdaptor_Curve>(I1->Value());
-      if (Bc.IsNull())
-      {
-        ie = H1.AddElement(*Gc, TopAbs_FORWARD);
-      }
-      else
-      {
-        ie = H1.AddElement(*Bc, Bc->Edge().Orientation());
-      }
-      M1.Bind(ie, I1->Value());
+      const auto aBoundary = I1->Value();
+      M1.Bind(addBoundary(H1, aBoundary), aBoundary);
     }
     iH1 = H1.Trim(ll1);
     H1.ComputeDomains(iH1);
@@ -811,17 +817,8 @@ bool ChFi3d_Builder::SplitKPart(const occ::handle<ChFiDS_SurfData>&             
     ll2.Load(C2);
     for (I2->Init(); I2->More(); I2->Next())
     {
-      occ::handle<BRepAdaptor_Curve2d> Bc = occ::down_cast<BRepAdaptor_Curve2d>(I2->Value());
-      occ::handle<Geom2dAdaptor_Curve> Gc = occ::down_cast<Geom2dAdaptor_Curve>(I2->Value());
-      if (Bc.IsNull())
-      {
-        ie = H2.AddElement(*Gc, TopAbs_FORWARD);
-      }
-      else
-      {
-        ie = H2.AddElement(*Bc, Bc->Edge().Orientation());
-      }
-      M2.Bind(ie, I2->Value());
+      const auto aBoundary = I2->Value();
+      M2.Bind(addBoundary(H2, aBoundary), aBoundary);
     }
     iH2 = H2.Trim(ll2);
     H2.ComputeDomains(iH2);
