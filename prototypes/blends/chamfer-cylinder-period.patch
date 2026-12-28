@@ -1,0 +1,54 @@
+diff --git a/src/ModelingAlgorithms/TKFillet/ChFiKPart/ChFiKPart_ComputeData_ChAsymPlnCyl.cxx b/src/ModelingAlgorithms/TKFillet/ChFiKPart/ChFiKPart_ComputeData_ChAsymPlnCyl.cxx
+index 592140c1b..c2f56a625 100644
+--- a/src/ModelingAlgorithms/TKFillet/ChFiKPart/ChFiKPart_ComputeData_ChAsymPlnCyl.cxx
++++ b/src/ModelingAlgorithms/TKFillet/ChFiKPart/ChFiKPart_ComputeData_ChAsymPlnCyl.cxx
+@@ -386,8 +386,8 @@ bool ChFiKPart_MakeChAsym(TopOpeBRepDS_DataStructure&         DStr,
+                           const occ::handle<ChFiDS_SurfData>& Data,
+                           const gp_Pln&                       Pln,
+                           const gp_Cylinder&                  Cyl,
+-                          const double /*fu*/,
+-                          const double /*lu*/,
++                          const double fu,
++                          const double lu,
+                           const TopAbs_Orientation Or1,
+                           const TopAbs_Orientation Or2,
+                           const double             Dis,
+@@ -504,6 +504,11 @@ bool ChFiKPart_MakeChAsym(TopOpeBRepDS_DataStructure&         DStr,
+   double UOnCyl, VOnCyl, UOnPln, VOnPln;
+   gp_Vec DUOnCyl, DVOnCyl;
+   ElSLib::Parameters(Cyl, POnCyl, UOnCyl, VOnCyl);
++  constexpr double tesp = Precision::Confusion();
++  if (UOnCyl < fu - tesp || UOnCyl > lu + tesp)
++  {
++    UOnCyl = ElCLib::InPeriod(UOnCyl, fu, fu + 2 * M_PI);
++  }
+   ElSLib::CylinderD1(UOnCyl, VOnCyl, AxCyl, Cyl.Radius(), POnCyl, DUOnCyl, DVOnCyl);
+ 
+   // Construction of the point on the plane
+diff --git a/src/ModelingAlgorithms/TKFillet/ChFiKPart/ChFiKPart_ComputeData_ChPlnCyl.cxx b/src/ModelingAlgorithms/TKFillet/ChFiKPart/ChFiKPart_ComputeData_ChPlnCyl.cxx
+index bade0edf5..f29d0880b 100644
+--- a/src/ModelingAlgorithms/TKFillet/ChFiKPart/ChFiKPart_ComputeData_ChPlnCyl.cxx
++++ b/src/ModelingAlgorithms/TKFillet/ChFiKPart/ChFiKPart_ComputeData_ChPlnCyl.cxx
+@@ -383,8 +383,8 @@ bool ChFiKPart_MakeChamfer(TopOpeBRepDS_DataStructure&         DStr,
+                            const ChFiDS_ChamfMode              theMode,
+                            const gp_Pln&                       Pln,
+                            const gp_Cylinder&                  Cyl,
+-                           const double /*fu*/,
+-                           const double /*lu*/,
++                           const double fu,
++                           const double lu,
+                            const TopAbs_Orientation Or1,
+                            const TopAbs_Orientation Or2,
+                            const double             dis1,
+@@ -472,6 +472,11 @@ bool ChFiKPart_MakeChamfer(TopOpeBRepDS_DataStructure&         DStr,
+   // construction of chamfer
+   double UOnCyl, VOnCyl, UOnPln, VOnPln;
+   ElSLib::Parameters(Cyl, POnCyl, UOnCyl, VOnCyl);
++  constexpr double tesp = Precision::Confusion();
++  if (UOnCyl < fu - tesp || UOnCyl > lu + tesp)
++  {
++    UOnCyl = ElCLib::InPeriod(UOnCyl, fu, fu + 2 * M_PI);
++  }
+   POnCyl = ElSLib::CylinderValue(UOnCyl, VOnCyl, AxCyl, Cyl.Radius());
+   ElSLib::Parameters(Pln, POnPln, UOnPln, VOnPln);
+   POnPln = ElSLib::PlaneValue(UOnPln, VOnPln, AxPln);

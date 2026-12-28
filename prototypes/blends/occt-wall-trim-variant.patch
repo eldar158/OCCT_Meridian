@@ -1,0 +1,2358 @@
+diff --git a/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder.cxx b/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder.cxx
+index 16bf032ba8dc2e30056566478554e728269b4718..9d575a1cace93144b7270c267af9baa1c4034484 100644
+--- a/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder.cxx
++++ b/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder.cxx
+@@ -24,6 +24,7 @@
+ // code is involved and which license requirement needs to be resolved.
+ 
+ #include <Adaptor2d_Curve2d.hxx>
++#include <BRepCheck_Analyzer.hxx>
+ #include <Blend_FuncInv.hxx>
+ #include <BRepBlend_Line.hxx>
+ #include <BRepLib.hxx>
+@@ -240,6 +241,7 @@ void ChFi3d_Builder::Compute()
+   done = (badstripes.IsEmpty());
+ 
+   // construct fillets on each vertex + feed the Ds
++  occ::handle<ChFiDS_Stripe> anObstacleStripe;
+   if (done)
+   {
+     int j;
+@@ -248,7 +250,14 @@ void ChFi3d_Builder::Compute()
+       try
+       {
+         OCC_CATCH_SIGNALS
+-        PerformFilletOnVertex(j);
++        if (myVDataMap(j).Extent() == 1 && PerformWallTrim(j))
++        {
++          anObstacleStripe = myVDataMap(j).First();
++        }
++        else
++        {
++          PerformFilletOnVertex(j);
++        }
+       }
+       catch (Standard_Failure const& anException)
+       {
+@@ -524,6 +533,12 @@ void ChFi3d_Builder::Compute()
+       }
+     }
+   }
++  if (done && !anObstacleStripe.IsNull() && !BRepCheck_Analyzer(myShapeResult).IsValid())
++  {
++    anObstacleStripe->Spine()->SetErrorStatus(ChFiDS_Error);
++    badstripes.Append(anObstacleStripe);
++    done = false;
++  }
+ }
+ 
+ //=======================================================================
+@@ -562,38 +577,20 @@ void ChFi3d_Builder::PerformSingularCorner(const int Index)
+       }
+       double                    tolreached;
+       double                    Pardeb, Parfin;
+-      gp_Pnt2d                  VOnS1, VOnS2;
+       occ::handle<Geom_Curve>   C3d;
+       occ::handle<Geom2d_Curve> PCurv;
+       TopOpeBRepDS_Curve        Crv;
+-      if (isfirst)
+-      {
+-        VOnS1 =
+-          Fd->InterferenceOnS1().PCurveOnSurf()->Value(Fd->InterferenceOnS1().FirstParameter());
+-        VOnS2 =
+-          Fd->InterferenceOnS2().PCurveOnSurf()->Value(Fd->InterferenceOnS2().FirstParameter());
+-      }
+-      else
+-      {
+-        VOnS1 =
+-          Fd->InterferenceOnS1().PCurveOnSurf()->Value(Fd->InterferenceOnS1().LastParameter());
+-        VOnS2 =
+-          Fd->InterferenceOnS2().PCurveOnSurf()->Value(Fd->InterferenceOnS2().LastParameter());
+-      }
+-
+-      ChFi3d_ComputeArete(CV1,
+-                          VOnS1,
+-                          CV2,
+-                          VOnS2,
+-                          DStr.Surface(Fd->Surf()).Surface(),
++      ChFi3d_ComputeArete(*Fd,
++                          DStr,
++                          isfirst,
++                          1,
+                           C3d,
+                           PCurv,
+                           Pardeb,
+                           Parfin,
+                           tolapp3d,
+                           tolapp2d,
+-                          tolreached,
+-                          0);
++                          tolreached);
+       Crv   = TopOpeBRepDS_Curve(C3d, tolreached);
+       Icurv = DStr.AddCurve(Crv);
+ 
+diff --git a/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder.hxx b/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder.hxx
+index ab5614b1af8cb9ba4ae7bb927896cf623a5c8cf3..27e3d0c8a2ae45a0c3f4e0a3ccf5320f79e595c7 100644
+--- a/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder.hxx
++++ b/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder.hxx
+@@ -838,6 +838,19 @@ private:
+   //! than default initial value.
+   Standard_EXPORT void UpdateTolesp();
+ 
++  bool PerformWallTrim(const int theIndex);
++
++  occ::handle<ChFiDS_SurfData> ComputeKPart(const ChFiDS_Stripe&                    theStripe,
++                                            int                                     theEdge,
++                                            const occ::handle<BRepAdaptor_Surface>& theSupport1,
++                                            const occ::handle<BRepAdaptor_Surface>& theSupport2);
++
++  bool FindWallAtRailEnd(const occ::handle<ChFiDS_Spine>& theSpine,
++                         const ChFiDS_SurfData&           thePatch,
++                         const bool                       theFirst,
++                         const int                        theSide,
++                         TopoDS_Face&                     theWall) const;
++
+   TopoDS_Shape                   myShape;
+   double                         angular;
+   NCollection_List<TopoDS_Shape> myGenerated;
+diff --git a/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder_0.cxx b/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder_0.cxx
+index e0000ef57dedda2512ddd75be2c5623e98f5af97..3745a996883f09f80a384e64767fb1cc67374f6e 100644
+--- a/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder_0.cxx
++++ b/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder_0.cxx
+@@ -2327,6 +2327,38 @@ int ChFi3d_SolidIndex(const occ::handle<ChFiDS_Spine>& sp,
+ 
+ //=================================================================================================
+ 
++void ChFi3d_ComputeArete(const ChFiDS_SurfData&            thePatch,
++                         const TopOpeBRepDS_DataStructure& theDS,
++                         bool                              theFirst,
++                         int                               theFromSide,
++                         occ::handle<Geom_Curve>&          theCurve,
++                         occ::handle<Geom2d_Curve>&        thePCurve,
++                         double&                           theStart,
++                         double&                           theEnd,
++                         double                            theTol3d,
++                         double                            theTol2d,
++                         double&                           theTolReached)
++{
++  const int   aToSide = 3 - theFromSide;
++  const auto& aFrom   = thePatch.Interference(theFromSide);
++  const auto& aTo     = thePatch.Interference(aToSide);
++  ChFi3d_ComputeArete(thePatch.Vertex(theFirst, theFromSide),
++                      aFrom.PCurveOnSurf()->Value(aFrom.Parameter(theFirst)),
++                      thePatch.Vertex(theFirst, aToSide),
++                      aTo.PCurveOnSurf()->Value(aTo.Parameter(theFirst)),
++                      theDS.Surface(thePatch.Surf()).Surface(),
++                      theCurve,
++                      thePCurve,
++                      theStart,
++                      theEnd,
++                      theTol3d,
++                      theTol2d,
++                      theTolReached,
++                      0);
++}
++
++//=================================================================================================
++
+ int ChFi3d_IndexPointInDS(const ChFiDS_CommonPoint& P1, TopOpeBRepDS_DataStructure& DStr)
+ {
+   if (P1.IsVertex())
+@@ -2567,6 +2599,39 @@ static bool findIndexPoint(const TopOpeBRepDS_DataStructure&   DStr,
+ 
+ //=================================================================================================
+ 
++bool ChFi3d_ContainsSubShape(const TopoDS_Shape& theShape, const TopoDS_Shape& theSubShape)
++{
++  if (theSubShape.IsNull())
++  {
++    return false;
++  }
++  for (TopExp_Explorer anExp(theShape, theSubShape.ShapeType()); anExp.More(); anExp.Next())
++  {
++    if (anExp.Current().IsSame(theSubShape))
++    {
++      return true;
++    }
++  }
++  return false;
++}
++
++//=================================================================================================
++
++void ChFi3d_FilPointOnArc(TopOpeBRepDS_DataStructure& theDS,
++                          const ChFiDS_CommonPoint&   thePoint,
++                          int                         theArcIndex,
++                          int                         thePointIndex)
++{
++  theDS.ChangeShapeInterferences(thePoint.Arc())
++    .Append(ChFi3d_FilPointInDS(thePoint.TransitionOnArc(),
++                                theArcIndex,
++                                thePointIndex,
++                                thePoint.ParameterOnArc(),
++                                thePoint.IsVertex()));
++}
++
++//=================================================================================================
++
+ void ChFi3d_FilDS(const int                         SolidIndex,
+                   const occ::handle<ChFiDS_Stripe>& CorDat,
+                   TopOpeBRepDS_DataStructure&       DStr,
+@@ -2592,14 +2657,9 @@ void ChFi3d_FilDS(const int                         SolidIndex,
+   int                Icurv = 0;
+   int                Iarc1 = 0, Iarc2 = 0;
+   TopAbs_Orientation trafil1 = TopAbs_FORWARD, trafil2 = TopAbs_FORWARD;
+-  int                IcFil1, IcFil2, Isurf, Ishape1, Ishape2;
++  int                                                Isurf, Ishape1, Ishape2;
+   double             Pardeb = 0., Parfin = 0.;
+   TopAbs_Orientation ET1;
+-  occ::handle<TopOpeBRepDS_CurvePointInterference>   Interfp1, Interfp2;
+-  occ::handle<TopOpeBRepDS_SurfaceCurveInterference> Interfc1, Interfc2;
+-  occ::handle<TopOpeBRepDS_SurfaceCurveInterference> Interfc3, Interfc4;
+-  occ::handle<TopOpeBRepDS_CurvePointInterference>   Interfp3, Interfp4;
+-  occ::handle<TopOpeBRepDS_CurvePointInterference>   Interfp5, Interfp6;
+   TopoDS_Face                                        F;
+   occ::handle<Geom2d_Curve>                          PCurv;
+   TopOpeBRepDS_Curve                                 Crv;
+@@ -2613,6 +2673,42 @@ void ChFi3d_FilDS(const int                         SolidIndex,
+   ChFiDS_CommonPoint V3;
+   ChFiDS_CommonPoint V4;
+ 
++  auto addCurveOnPatch = [&](int                              theCurve,
++                             const occ::handle<Geom2d_Curve>& thePCurve,
++                             TopAbs_Orientation               theOrientation,
++                             bool                             isDegenerate) {
++    const auto anInterference = ChFi3d_FilCurveInDS(theCurve, Isurf, thePCurve, theOrientation);
++    DStr.ChangeSurfaceInterferences(Isurf).Append(anInterference);
++    if (isDegenerate)
++    {
++      auto& aCurve = DStr.ChangeCurve(theCurve);
++      aCurve.ChangeCurve().Nullify();
++      occ::handle<TopOpeBRepDS_Interference> anEmpty;
++      aCurve.SetSCI(anInterference, anEmpty);
++    }
++  };
++
++  // Write transverse sections at stripe ends and between consecutive patches.
++  auto addSection = [&](TopAbs_Orientation thePCurveOrientation, bool isStripeEnd) {
++    auto& aPoints = DStr.ChangeCurveInterferences(Icurv);
++    if (aPoints.IsEmpty())
++    {
++      const bool isReversed    = thePCurveOrientation == TopAbs_REVERSED;
++      const auto anOrientation = isReversed ? TopAbs_REVERSED : TopAbs_FORWARD;
++      aPoints.Append(
++        ChFi3d_FilPointInDS(anOrientation, Icurv, Ipoin1, isReversed ? Parfin : Pardeb, isVertex1));
++      aPoints.Append(ChFi3d_FilPointInDS(TopAbs::Reverse(anOrientation),
++                                         Icurv,
++                                         Ipoin2,
++                                         isReversed ? Pardeb : Parfin,
++                                         isVertex2));
++    }
++    addCurveOnPatch(Icurv,
++                    PCurv,
++                    TopAbs::Compose(ET1, thePCurveOrientation),
++                    isStripeEnd && Ipoin1 == Ipoin2);
++  };
++
+   // Nullify degenerated ChFi/Faces interferences, eap occ293
+   int j;
+   if (SeqFil.Length() > 1)
+@@ -2624,7 +2720,7 @@ void ChFi3d_FilDS(const int                         SolidIndex,
+       for (onS = 1; onS <= 2; onS++)
+       {
+         const ChFiDS_FaceInterference& Fi = Fd->Interference(onS);
+-        IcFil1                            = Fi.LineIndex();
++        const int                      IcFil1 = Fi.LineIndex();
+         if (!IcFil1)
+         {
+           continue;
+@@ -2689,7 +2785,11 @@ void ChFi3d_FilDS(const int                         SolidIndex,
+                                                 TopOpeBRepDS_SURFACE,
+                                                 Isurf);
+ 
+-    SolidInterfs.Append(SSI);
++    const bool continuesPrevious = j > 1 && SeqFil(j - 1)->Surf() == Isurf;
++    if (!continuesPrevious)
++    {
++      SolidInterfs.Append(SSI);
++    }
+ 
+     const ChFiDS_FaceInterference& Fi1 = Fd->InterferenceOnS1();
+     const ChFiDS_FaceInterference& Fi2 = Fd->InterferenceOnS2();
+@@ -2706,12 +2806,7 @@ void ChFi3d_FilDS(const int                         SolidIndex,
+         if (ChFi3d_Contains(DStr.ShapeInterferences(Iarc1), Iarc1, Ipoin1)
+             && (V1.TransitionOnArc() != V3.TransitionOnArc()))
+         {
+-          Interfp1 = ChFi3d_FilPointInDS(V1.TransitionOnArc(),
+-                                         Iarc1,
+-                                         Ipoin1,
+-                                         V1.ParameterOnArc(),
+-                                         V1.IsVertex());
+-          DStr.ChangeShapeInterferences(V1.Arc()).Append(Interfp1);
++          ChFi3d_FilPointOnArc(DStr, V1, Iarc1, Ipoin1);
+         }
+       }
+ 
+@@ -2722,12 +2817,7 @@ void ChFi3d_FilDS(const int                         SolidIndex,
+         if (ChFi3d_Contains(DStr.ShapeInterferences(Iarc2), Iarc2, Ipoin2)
+             && (V2.TransitionOnArc() != V4.TransitionOnArc()))
+         {
+-          Interfp2 = ChFi3d_FilPointInDS(V2.TransitionOnArc(),
+-                                         Iarc2,
+-                                         Ipoin2,
+-                                         V2.ParameterOnArc(),
+-                                         V2.IsVertex());
+-          DStr.ChangeShapeInterferences(V2.Arc()).Append(Interfp2);
++          ChFi3d_FilPointOnArc(DStr, V2, Iarc2, Ipoin2);
+         }
+       }
+     }
+@@ -2820,11 +2910,12 @@ void ChFi3d_FilDS(const int                         SolidIndex,
+               break;
+             }
+           }
+-          OVtx          = TopAbs::Reverse(OVtx);
+-          double parVtx = BRep_Tool::Parameter(BoutdeVtx, Arcspine);
+-          occ::handle<TopOpeBRepDS_CurvePointInterference> interfv =
+-            ChFi3d_FilVertexInDS(OVtx, IArcspine, IVtx, parVtx);
+-          DStr.ChangeShapeInterferences(IArcspine).Append(interfv);
++          if (ex.More())
++          {
++            double parVtx = BRep_Tool::Parameter(BoutdeVtx, Arcspine);
++            DStr.ChangeShapeInterferences(IArcspine).Append(
++              ChFi3d_FilVertexInDS(TopAbs::Reverse(OVtx), IArcspine, IVtx, parVtx));
++          }
+         }
+       }
+       else
+@@ -2834,12 +2925,7 @@ void ChFi3d_FilDS(const int                         SolidIndex,
+           Iarc1 = DStr.AddShape(V1.Arc());
+           if (!ChFi3d_Contains(DStr.ShapeInterferences(Iarc1), Iarc1, Ipoin1))
+           {
+-            Interfp1 = ChFi3d_FilPointInDS(V1.TransitionOnArc(),
+-                                           Iarc1,
+-                                           Ipoin1,
+-                                           V1.ParameterOnArc(),
+-                                           isVertex1);
+-            DStr.ChangeShapeInterferences(V1.Arc()).Append(Interfp1);
++            ChFi3d_FilPointOnArc(DStr, V1, Iarc1, Ipoin1);
+           }
+         }
+ 
+@@ -2848,19 +2934,13 @@ void ChFi3d_FilDS(const int                         SolidIndex,
+           Iarc2 = DStr.AddShape(V2.Arc());
+           if (!ChFi3d_Contains(DStr.ShapeInterferences(Iarc2), Iarc2, Ipoin2))
+           {
+-            Interfp2 = ChFi3d_FilPointInDS(V2.TransitionOnArc(),
+-                                           Iarc2,
+-                                           Ipoin2,
+-                                           V2.ParameterOnArc(),
+-                                           isVertex2);
+-            DStr.ChangeShapeInterferences(V2.Arc()).Append(Interfp2);
++            ChFi3d_FilPointOnArc(DStr, V2, Iarc2, Ipoin2);
+           }
+         }
+       }
+ 
+       if (!isInDS1)
+       {
+-        ET1   = TopAbs::Compose(ET1, CorDat->FirstPCurveOrientation());
+         Icurv = CorDat->FirstCurve();
+         if (Closed && !Singulier_en_Bout)
+         {
+@@ -2869,40 +2949,14 @@ void ChFi3d_FilDS(const int                         SolidIndex,
+         }
+         PCurv = CorDat->FirstPCurve();
+         CorDat->FirstParameters(Pardeb, Parfin);
+-
+-        NCollection_List<occ::handle<TopOpeBRepDS_Interference>>& Li =
+-          DStr.ChangeCurveInterferences(Icurv);
+-        if (Li.IsEmpty())
+-        {
+-          if (CorDat->FirstPCurveOrientation() == TopAbs_REVERSED)
+-          {
+-            Interfp1 = ChFi3d_FilPointInDS(TopAbs_REVERSED, Icurv, Ipoin1, Parfin, isVertex1);
+-            Interfp2 = ChFi3d_FilPointInDS(TopAbs_FORWARD, Icurv, Ipoin2, Pardeb, isVertex2);
+-          }
+-          else
+-          {
+-            Interfp1 = ChFi3d_FilPointInDS(TopAbs_FORWARD, Icurv, Ipoin1, Pardeb, isVertex1);
+-            Interfp2 = ChFi3d_FilPointInDS(TopAbs_REVERSED, Icurv, Ipoin2, Parfin, isVertex2);
+-          }
+-          Li.Append(Interfp1);
+-          Li.Append(Interfp2);
+-        }
+-        Interfc1 = ChFi3d_FilCurveInDS(Icurv, Isurf, PCurv, ET1);
+-        DStr.ChangeSurfaceInterferences(Isurf).Append(Interfc1);
+-        if (Ipoin1 == Ipoin2)
+-        {
+-          TopOpeBRepDS_Curve& TCurv = DStr.ChangeCurve(Icurv);
+-          TCurv.ChangeCurve().Nullify();
+-          occ::handle<TopOpeBRepDS_Interference> bidinterf;
+-          TCurv.SetSCI(Interfc1, bidinterf);
+-        }
++        addSection(CorDat->FirstPCurveOrientation(), true);
+       }
+     } // End of the Initial Processing (j==1)
+     else
+     {
+       // ---- Interference between Fillets ------
+ 
+-      if (!isInDS1)
++      if (!isInDS1 && !continuesPrevious)
+       { // eap, Apr 29 2002, occ 293
+ 
+         if (Degene && isVertex1)
+@@ -2935,13 +2989,7 @@ void ChFi3d_FilDS(const int                         SolidIndex,
+         TopOpeBRepDS_Curve& TCurv = DStr.ChangeCurve(Icurv);
+         if (Degene)
+         {
+-          // pcurve is associated via SCI to TopOpeBRepDSCurve.
+           ChFi3d_ComputePCurv(UV1, UV2, PCurv, Pardeb, Parfin);
+-          Interfc1 = ChFi3d_FilCurveInDS(Icurv, Isurf, PCurv, ET1);
+-          DStr.ChangeSurfaceInterferences(Isurf).Append(Interfc1);
+-          TCurv.ChangeCurve().Nullify();
+-          occ::handle<TopOpeBRepDS_Interference> bidinterf;
+-          TCurv.SetSCI(Interfc1, bidinterf);
+         }
+         else
+         {
+@@ -2958,216 +3006,100 @@ void ChFi3d_FilDS(const int                         SolidIndex,
+                               tol3d,
+                               tolreached);
+           TCurv.Tolerance(std::max(TCurv.Tolerance(), tolreached));
+-          Interfc1 = ChFi3d_FilCurveInDS(Icurv, Isurf, PCurv, ET1);
+-          DStr.ChangeSurfaceInterferences(Isurf).Append(Interfc1);
+         }
++        addCurveOnPatch(Icurv, PCurv, ET1, Degene);
+       }
+     } // End of Interference between fillets
+ 
+-    // ---- Interference Fillets / Faces
+-    IcFil1 = Fi1.LineIndex();
+-
+-    if (IcFil1 != 0)
++    // Store the first rail before the second so a pinch can share its endpoint.
++    for (int aSide : {1, 2})
+     {
+-      Interfc3 = ChFi3d_FilCurveInDS(IcFil1, Isurf, Fi1.PCurveOnSurf(), trafil1);
+-      DStr.ChangeSurfaceInterferences(Isurf).Append(Interfc3);
+-      Ishape1 = Fd->IndexOfS1();
+-      // Case of degenerated edge : pcurve is associated via SCI
+-      // to TopOpeBRepDSCurve.
+-      TopOpeBRepDS_Curve& cc = DStr.ChangeCurve(IcFil1);
+-      if (cc.Curve().IsNull())
+-      {
+-        occ::handle<TopOpeBRepDS_Interference> bidinterf;
+-        cc.SetSCI(Interfc3, bidinterf);
+-      }
+-      else
+-      {
+-        ChFiDS_Regul regon1;
+-        regon1.SetCurve(IcFil1);
+-        regon1.SetS1(Isurf, false);
+-        if (Ishape1 < 0)
+-        {
+-          Ishape1 = -Ishape1;
+-          regon1.SetS2(Ishape1, false);
+-          Interfc1 = ChFi3d_FilCurveInDS(IcFil1, Ishape1, Fi1.PCurveOnFace(), Fi1.Transition());
+-          DStr.ChangeSurfaceInterferences(Ishape1).Append(Interfc1);
+-        }
+-        else if (Ishape1 > 0)
+-        {
+-          regon1.SetS2(Ishape1, true);
+-          Interfc1 = ChFi3d_FilCurveInDS(IcFil1, Ishape1, Fi1.PCurveOnFace(), Fi1.Transition());
+-          DStr.ChangeShapeInterferences(Ishape1).Append(Interfc1);
+-        }
+-        reglist.Append(regon1);
+-      }
+-      // Indice and type of the point at End
+-      int  ipoin;
+-      bool isVertex = Fd->VertexLastOnS1().IsVertex();
+-      if (j == SeqFil.Length())
+-      {
+-        ipoin = CorDat->IndexLastPointOnS1();
+-      }
+-      else if (j == (SeqFil.Length() - 1) && /*Closed &&*/
+-               (DStr.Curve(SeqFil.Last()->InterferenceOnS1().LineIndex()).Curve().IsNull()))
+-      {
+-        if (Closed)
+-        {
+-          ipoin    = CorDat->IndexFirstPointOnS1();
+-          isVertex = SeqFil(1)->VertexFirstOnS1().IsVertex();
+-        }
+-        else
+-        {
+-          ipoin    = CorDat->IndexLastPointOnS1();
+-          isVertex = SeqFil.Last()->VertexLastOnS1().IsVertex();
+-        }
+-      }
+-      else if (DStr.Curve(IcFil1).Curve().IsNull())
+-      { // Rotation !!
+-        ipoin    = Ipoin1;
+-        isVertex = isVertex1;
+-      }
+-      else if (((j == 1) || (j == SeqFil.Length() - 1))
+-               && ((Fd->VertexLastOnS1().Point().IsEqual(SeqFil(1)->VertexFirstOnS1().Point(),
+-                                                         1.e-7))
+-                   || (Fd->VertexLastOnS1().Point().IsEqual(
+-                     SeqFil(SeqFil.Length())->VertexLastOnS1().Point(),
+-                     1.e-7))))
++      const auto& aRail       = aSide == 1 ? Fi1 : Fi2;
++      const int   aCurveIndex = aRail.LineIndex();
++      if (aCurveIndex == 0)
+       {
+-        // Case of SurfData cut in "Triangular" way.
+-        ipoin = CorDat->IndexLastPointOnS1();
+-
+-        // eap, Apr 29 2002, occ 293
+-      }
+-      else if (isInDS2 && findIndexPoint(DStr, Fd, 1, ipoin))
+-      {
+-      }
+-      else
+-      {
+-        ipoin = ChFi3d_IndexPointInDS(Fd->VertexLastOnS1(), DStr);
+-      }
+-
+-      NCollection_List<occ::handle<TopOpeBRepDS_Interference>>& Li =
+-        DStr.ChangeCurveInterferences(IcFil1);
+-
+-      if (!ChFi3d_Contains(Li, IcFil1, Ipoin1))
+-      {
+-
+-        Interfp1 =
+-          ChFi3d_FilPointInDS(TopAbs_FORWARD, IcFil1, Ipoin1, Fi1.FirstParameter(), isVertex1);
+-        DStr.ChangeCurveInterferences(IcFil1).Append(Interfp1);
+-      }
+-      if (ipoin == Ipoin1 || !ChFi3d_Contains(Li, IcFil1, ipoin))
+-      {
+-        Interfp3 =
+-          ChFi3d_FilPointInDS(TopAbs_REVERSED, IcFil1, ipoin, Fi1.LastParameter(), isVertex);
+-        DStr.ChangeCurveInterferences(IcFil1).Append(Interfp3);
++        continue;
+       }
+-      Ipoin1    = ipoin;
+-      isVertex1 = isVertex;
+-    }
+ 
+-    IcFil2 = Fi2.LineIndex();
+-    if (IcFil2 != 0)
+-    {
+-      Interfc4 = ChFi3d_FilCurveInDS(IcFil2, Isurf, Fi2.PCurveOnSurf(), trafil2);
+-      DStr.ChangeSurfaceInterferences(Isurf).Append(Interfc4);
+-      Ishape2 = Fd->IndexOfS2();
+-      // Case of degenerated edge : pcurve is associated via SCI
+-      // to TopOpeBRepDSCurve.
+-      TopOpeBRepDS_Curve& cc = DStr.ChangeCurve(IcFil2);
+-      if (cc.Curve().IsNull())
+-      {
+-        occ::handle<TopOpeBRepDS_Interference> bidinterf;
+-        cc.SetSCI(Interfc4, bidinterf);
+-      }
+-      else
++      const auto aTransition  = aSide == 1 ? trafil1 : trafil2;
++      const bool isDegenerate = DStr.Curve(aCurveIndex).Curve().IsNull();
++      addCurveOnPatch(aCurveIndex, aRail.PCurveOnSurf(), aTransition, isDegenerate);
++      if (!isDegenerate)
+       {
+-        ChFiDS_Regul regon2;
+-        regon2.SetCurve(IcFil2);
+-        regon2.SetS1(Isurf, false);
+-        if (Ishape2 < 0)
++        ChFiDS_Regul aRegularity;
++        aRegularity.SetCurve(aCurveIndex);
++        aRegularity.SetS1(Isurf, false);
++        const int aSupport = Fd->Index(aSide);
++        if (aSupport != 0)
+         {
+-          Ishape2 = -Ishape2;
+-          regon2.SetS2(Ishape2, false);
+-          Interfc2 = ChFi3d_FilCurveInDS(IcFil2, Ishape2, Fi2.PCurveOnFace(), Fi2.Transition());
+-          DStr.ChangeSurfaceInterferences(Ishape2).Append(Interfc2);
++          const bool isFace  = aSupport > 0;
++          const int  anIndex = std::abs(aSupport);
++          aRegularity.SetS2(anIndex, isFace);
++          auto& aCurves = isFace ? DStr.ChangeShapeInterferences(anIndex)
++                                 : DStr.ChangeSurfaceInterferences(anIndex);
++          aCurves.Append(
++            ChFi3d_FilCurveInDS(aCurveIndex, anIndex, aRail.PCurveOnFace(), aRail.Transition()));
+         }
+-        else if (Ishape2 > 0)
+-        {
+-          regon2.SetS2(Ishape2, true);
+-          Interfc2 = ChFi3d_FilCurveInDS(IcFil2, Ishape2, Fi2.PCurveOnFace(), Fi2.Transition());
+-          DStr.ChangeShapeInterferences(Ishape2).Append(Interfc2);
+-        }
+-        reglist.Append(regon2);
++        reglist.Append(aRegularity);
+       }
+-      // Indice and type of the point in End
+-      int  ipoin;
+-      bool isVertex = Fd->VertexLastOnS2().IsVertex();
++
++      int&        aStartPoint   = aSide == 1 ? Ipoin1 : Ipoin2;
++      bool&       isStartVertex = aSide == 1 ? isVertex1 : isVertex2;
++      const auto& anEnd         = Fd->Vertex(false, aSide);
++      const int   aLastCurve    = SeqFil.Last()->Interference(aSide).LineIndex();
++      int         anEndPoint;
++      bool        isEndVertex = anEnd.IsVertex();
+       if (j == SeqFil.Length())
+       {
+-        ipoin = CorDat->IndexLastPointOnS2();
++        anEndPoint = CorDat->IndexPoint(false, aSide);
+       }
+-      else if (j == (SeqFil.Length() - 1) && /*Closed &&*/
+-               (DStr.Curve(SeqFil.Last()->InterferenceOnS2().LineIndex()).Curve().IsNull()))
++      else if (j == SeqFil.Length() - 1 && aLastCurve != 0
++               && DStr.Curve(aLastCurve).Curve().IsNull())
+       {
+-        if (Closed)
+-        {
+-          ipoin    = CorDat->IndexFirstPointOnS2();
+-          isVertex = SeqFil(1)->VertexFirstOnS2().IsVertex();
+-        }
+-        else
+-        {
+-          ipoin    = CorDat->IndexLastPointOnS2();
+-          isVertex = SeqFil.Last()->VertexLastOnS2().IsVertex();
+-        }
++        anEndPoint             = CorDat->IndexPoint(Closed, aSide);
++        const auto& anEndPatch = Closed ? SeqFil.First() : SeqFil.Last();
++        isEndVertex            = anEndPatch->Vertex(Closed, aSide).IsVertex();
+       }
+-      else if (DStr.Curve(IcFil2).Curve().IsNull())
+-      { // Rotation !!
+-        ipoin    = Ipoin2;
+-        isVertex = isVertex2;
+-      }
+-      else if (Fd->VertexLastOnS2().Point().IsEqual(Fd->VertexLastOnS1().Point(), 0))
+-      { // Pinch !!
+-        ipoin    = Ipoin1;
+-        isVertex = isVertex1;
++      else if (isDegenerate)
++      {
++        anEndPoint  = aStartPoint;
++        isEndVertex = isStartVertex;
+       }
+-      else if (((j == 1) || (j == SeqFil.Length() - 1))
+-               && ((Fd->VertexLastOnS2().Point().IsEqual(SeqFil(1)->VertexFirstOnS2().Point(),
+-                                                         1.e-7))
+-                   || (Fd->VertexLastOnS2().Point().IsEqual(
+-                     SeqFil(SeqFil.Length())->VertexLastOnS2().Point(),
+-                     1.e-7))))
++      else if (aSide == 2 && V4.Point().IsEqual(V3.Point(), 0.0))
+       {
+-        // Case of SurfData cut in "Triangular" way.
+-        ipoin = CorDat->IndexLastPointOnS2();
+-
+-        // eap, Apr 29 2002, occ 293
++        anEndPoint  = Ipoin1;
++        isEndVertex = isVertex1;
+       }
+-      else if (isInDS2 && findIndexPoint(DStr, Fd, 2, ipoin))
++      else if ((j == 1 || j == SeqFil.Length() - 1)
++               && (anEnd.Point().IsEqual(SeqFil.First()->Vertex(true, aSide).Point(), 1.e-7)
++                   || anEnd.Point().IsEqual(SeqFil.Last()->Vertex(false, aSide).Point(), 1.e-7)))
+       {
++        // The patch has a triangular end.
++        anEndPoint = CorDat->IndexPoint(false, aSide);
+       }
+-      else
++      else if (!isInDS2 || !findIndexPoint(DStr, Fd, aSide, anEndPoint))
+       {
+-        ipoin = ChFi3d_IndexPointInDS(Fd->VertexLastOnS2(), DStr);
++        anEndPoint = ChFi3d_IndexPointInDS(anEnd, DStr);
+       }
+-
+-      NCollection_List<occ::handle<TopOpeBRepDS_Interference>>& Li =
+-        DStr.ChangeCurveInterferences(IcFil2);
+-
+-      if (!ChFi3d_Contains(Li, IcFil2, Ipoin2))
++      auto& aPoints = DStr.ChangeCurveInterferences(aCurveIndex);
++      if (!ChFi3d_Contains(aPoints, aCurveIndex, aStartPoint))
+       {
+-        Interfp2 =
+-          ChFi3d_FilPointInDS(TopAbs_FORWARD, IcFil2, Ipoin2, Fi2.FirstParameter(), isVertex2);
+-        DStr.ChangeCurveInterferences(IcFil2).Append(Interfp2);
++        aPoints.Append(ChFi3d_FilPointInDS(TopAbs_FORWARD,
++                                           aCurveIndex,
++                                           aStartPoint,
++                                           aRail.FirstParameter(),
++                                           isStartVertex));
+       }
+-      if (ipoin == Ipoin2 || !ChFi3d_Contains(Li, IcFil2, ipoin))
++      if (anEndPoint == aStartPoint || !ChFi3d_Contains(aPoints, aCurveIndex, anEndPoint))
+       {
+-        Interfp4 =
+-          ChFi3d_FilPointInDS(TopAbs_REVERSED, IcFil2, ipoin, Fi2.LastParameter(), isVertex);
+-        DStr.ChangeCurveInterferences(IcFil2).Append(Interfp4);
++        aPoints.Append(ChFi3d_FilPointInDS(TopAbs_REVERSED,
++                                           aCurveIndex,
++                                           anEndPoint,
++                                           aRail.LastParameter(),
++                                           isEndVertex));
+       }
+-      Ipoin2    = ipoin;
+-      isVertex2 = isVertex;
++      aStartPoint   = anEndPoint;
++      isStartVertex = isEndVertex;
+     }
+ 
+     ET1 = trafil1;
+@@ -3182,36 +3114,8 @@ void ChFi3d_FilDS(const int                         SolidIndex,
+           reglist.Append(regcout);
+         }
+         PCurv = CorDat->LastPCurve();
+-        ET1   = TopAbs::Compose(ET1, CorDat->LastPCurveOrientation());
+         CorDat->LastParameters(Pardeb, Parfin);
+-        NCollection_List<occ::handle<TopOpeBRepDS_Interference>>& Li =
+-          DStr.ChangeCurveInterferences(Icurv);
+-        if (Li.IsEmpty())
+-        {
+-          if (CorDat->LastPCurveOrientation() == TopAbs_REVERSED)
+-          {
+-            Interfp5 = ChFi3d_FilPointInDS(TopAbs_REVERSED, Icurv, Ipoin1, Parfin, isVertex1);
+-            Interfp6 = ChFi3d_FilPointInDS(TopAbs_FORWARD, Icurv, Ipoin2, Pardeb, isVertex2);
+-          }
+-          else
+-          {
+-            Interfp5 = ChFi3d_FilPointInDS(TopAbs_FORWARD, Icurv, Ipoin1, Pardeb, isVertex1);
+-            Interfp6 = ChFi3d_FilPointInDS(TopAbs_REVERSED, Icurv, Ipoin2, Parfin, isVertex2);
+-          }
+-          Li.Append(Interfp5);
+-          Li.Append(Interfp6);
+-        }
+-        Interfc1 = ChFi3d_FilCurveInDS(Icurv, Isurf, PCurv, ET1);
+-        DStr.ChangeSurfaceInterferences(Isurf).Append(Interfc1);
+-        if (Ipoin1 == Ipoin2)
+-        {
+-          TopOpeBRepDS_Curve& TCurv = DStr.ChangeCurve(Icurv);
+-          TCurv.ChangeCurve().Nullify();
+-          occ::handle<TopOpeBRepDS_Interference> bidinterf;
+-          TCurv.SetSCI(Interfc1, bidinterf);
+-          //         bidinterf = TCurv.GetSCI1();
+-          //	  TCurv.SetSCI(bidinterf, Interfc1);
+-        }
++        addSection(CorDat->LastPCurveOrientation(), true);
+       }
+     }
+     else
+@@ -3220,35 +3124,27 @@ void ChFi3d_FilDS(const int                         SolidIndex,
+       //                Fd->VertexLastOnS2().Point(), 0) );
+ 
+       // eap, Apr 29 2002, occ 293
+-      if (!isInDS2)
++      if (!isInDS2 && SeqFil(j + 1)->Surf() != Isurf)
+       {
+ 
+         occ::handle<Geom_Curve> C3d;
+         double                  tolreached;
+-        ChFi3d_ComputeArete(
+-          Fd->VertexLastOnS1(),
+-          Fd->InterferenceOnS1().PCurveOnSurf()->Value(Fd->InterferenceOnS1().LastParameter()),
+-          Fd->VertexLastOnS2(),
+-          Fd->InterferenceOnS2().PCurveOnSurf()->Value(Fd->InterferenceOnS2().LastParameter()),
+-          DStr.Surface(Fd->Surf()).Surface(),
+-          C3d,
+-          PCurv,
+-          Pardeb,
+-          Parfin,
+-          tol3d,
+-          tol2d,
+-          tolreached,
+-          0);
++        ChFi3d_ComputeArete(*Fd,
++                            DStr,
++                            false,
++                            1,
++                            C3d,
++                            PCurv,
++                            Pardeb,
++                            Parfin,
++                            tol3d,
++                            tol2d,
++                            tolreached);
+         Crv   = TopOpeBRepDS_Curve(C3d, tolreached);
+         Icurv = DStr.AddCurve(Crv);
+         regfilfil.SetCurve(Icurv);
+         regfilfil.SetS1(Isurf, false);
+-        Interfp5 = ChFi3d_FilPointInDS(TopAbs_FORWARD, Icurv, Ipoin1, Pardeb, isVertex1);
+-        DStr.ChangeCurveInterferences(Icurv).Append(Interfp5);
+-        Interfp6 = ChFi3d_FilPointInDS(TopAbs_REVERSED, Icurv, Ipoin2, Parfin, isVertex2);
+-        DStr.ChangeCurveInterferences(Icurv).Append(Interfp6);
+-        Interfc1 = ChFi3d_FilCurveInDS(Icurv, Isurf, PCurv, ET1);
+-        DStr.ChangeSurfaceInterferences(Isurf).Append(Interfc1);
++        addSection(TopAbs_FORWARD, false);
+       }
+     }
+ 
+@@ -3294,21 +3190,15 @@ void ChFi3d_FilDS(const int                         SolidIndex,
+             NumEdge++; // Go to the next edge
+           }
+         }
+-        int IArcspine = DStr.AddShape(Arcspine);
+-        int IVtx;
+-        if (j == SeqFil.Length())
++        if (Trouve)
+         {
+-          IVtx = CorDat->IndexLastPointOnS1();
++          const int IArcspine = DStr.AddShape(Arcspine);
++          const int IVtx =
++            j == SeqFil.Length() ? CorDat->IndexLastPointOnS1() : DStr.AddShape(BoutdeVtx);
++          const double parVtx = BRep_Tool::Parameter(BoutdeVtx, Arcspine);
++          DStr.ChangeShapeInterferences(IArcspine).Append(
++            ChFi3d_FilVertexInDS(TopAbs::Reverse(OVtx), IArcspine, IVtx, parVtx));
+         }
+-        else
+-        {
+-          IVtx = DStr.AddShape(BoutdeVtx);
+-        }
+-        OVtx          = TopAbs::Reverse(OVtx);
+-        double parVtx = BRep_Tool::Parameter(BoutdeVtx, Arcspine);
+-        occ::handle<TopOpeBRepDS_CurvePointInterference> interfv =
+-          ChFi3d_FilVertexInDS(OVtx, IArcspine, IVtx, parVtx);
+-        DStr.ChangeShapeInterferences(IArcspine).Append(interfv);
+       }
+     } // end of degenerated case
+     else if (!Closed || j != SeqFil.Length())
+@@ -3321,13 +3211,7 @@ void ChFi3d_FilDS(const int                         SolidIndex,
+           Iarc1 = DStr.AddShape(V3.Arc());
+           if (!ChFi3d_Contains(DStr.ShapeInterferences(Iarc1), Iarc1, Ipoin1, V3.IsVertex(), true))
+           {
+-            occ::handle<TopOpeBRepDS_CurvePointInterference> Interfpp =
+-              ChFi3d_FilPointInDS(V3.TransitionOnArc(),
+-                                  Iarc1,
+-                                  Ipoin1,
+-                                  V3.ParameterOnArc(),
+-                                  V3.IsVertex());
+-            DStr.ChangeShapeInterferences(V3.Arc()).Append(Interfpp);
++            ChFi3d_FilPointOnArc(DStr, V3, Iarc1, Ipoin1);
+           }
+         }
+       }
+@@ -3339,13 +3223,7 @@ void ChFi3d_FilDS(const int                         SolidIndex,
+           Iarc2 = DStr.AddShape(V4.Arc());
+           if (!ChFi3d_Contains(DStr.ShapeInterferences(Iarc2), Iarc2, Ipoin2, V4.IsVertex(), true))
+           {
+-            occ::handle<TopOpeBRepDS_CurvePointInterference> Intfpp =
+-              ChFi3d_FilPointInDS(V4.TransitionOnArc(),
+-                                  Iarc2,
+-                                  Ipoin2,
+-                                  V4.ParameterOnArc(),
+-                                  V4.IsVertex());
+-            DStr.ChangeShapeInterferences(V4.Arc()).Append(Intfpp);
++            ChFi3d_FilPointOnArc(DStr, V4, Iarc2, Ipoin2);
+           }
+         }
+       }
+@@ -4808,10 +4686,14 @@ bool ChFi3d_SearchFD(TopOpeBRepDS_DataStructure&       DStr,
+ //=======================================================================
+ // function : Parameters
+ // purpose  : compute the parameters <u> and <v> of the 3d point <p3d>
+-//           on the surface <S> if it's an analytic surface
++//           on the surface <S>. Prefer a unique projection on other surfaces.
+ //=======================================================================
+ 
+-void ChFi3d_Parameters(const occ::handle<Geom_Surface>& S, const gp_Pnt& p3d, double& u, double& v)
++void ChFi3d_Parameters(const occ::handle<Geom_Surface>& S,
++                       const gp_Pnt&                    p3d,
++                       double&                          u,
++                       double&                          v,
++                       bool                             theUseClosest)
+ {
+   GeomAdaptor_Surface gas(S);
+   switch (gas.GetType())
+@@ -4835,14 +4717,11 @@ void ChFi3d_Parameters(const occ::handle<Geom_Surface>& S, const gp_Pnt& p3d, do
+     case GeomAbs_BSplineSurface:
+     default: {
+       GeomAPI_ProjectPointOnSurf tool(p3d, S);
+-      if (tool.NbPoints() != 1)
++      if (tool.NbPoints() == 0 || (!theUseClosest && tool.NbPoints() != 1))
+       {
+         throw StdFail_NotDone("ChFi3d_Parameters() - no projection results");
+       }
+-      else
+-      {
+-        tool.Parameters(1, u, v);
+-      }
++      tool.LowerDistanceParameters(u, v);
+     }
+   }
+ }
+diff --git a/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder_0.hxx b/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder_0.hxx
+index 853fa6c8c812b5ee1abab95870a82842ed810f14..c991f5ab8eccfa17194f8e4b2e5b03d67e80db5a 100644
+--- a/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder_0.hxx
++++ b/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder_0.hxx
+@@ -349,6 +349,19 @@ occ::handle<TopOpeBRepDS_SurfaceCurveInterference> ChFi3d_FilCurveInDS(
+   const occ::handle<Geom2d_Curve>& Pcurv,
+   const TopAbs_Orientation         Et);
+ 
++//! Computes the section between the two rails at one end of a blend patch.
++void ChFi3d_ComputeArete(const ChFiDS_SurfData&            thePatch,
++                         const TopOpeBRepDS_DataStructure& theDS,
++                         bool                              theFirst,
++                         int                               theFromSide,
++                         occ::handle<Geom_Curve>&          theCurve,
++                         occ::handle<Geom2d_Curve>&        thePCurve,
++                         double&                           theStart,
++                         double&                           theEnd,
++                         double                            theTol3d,
++                         double                            theTol2d,
++                         double&                           theTolReached);
++
+ TopAbs_Orientation ChFi3d_TrsfTrans(const IntSurf_TypeTrans T1);
+ 
+ Standard_EXPORT void ChFi3d_FilCommonPoint(const BRepBlend_Extremity& SP,
+@@ -375,6 +388,13 @@ occ::handle<TopOpeBRepDS_CurvePointInterference> ChFi3d_FilVertexInDS(const TopA
+                                                                       const int                Ip,
+                                                                       const double             Par);
+ 
++void ChFi3d_FilPointOnArc(TopOpeBRepDS_DataStructure& theDS,
++                          const ChFiDS_CommonPoint&   thePoint,
++                          int                         theArcIndex,
++                          int                         thePointIndex);
++
++bool ChFi3d_ContainsSubShape(const TopoDS_Shape& theShape, const TopoDS_Shape& theSubShape);
++
+ void ChFi3d_FilDS(const int                         SolidIndex,
+                   const occ::handle<ChFiDS_Stripe>& CorDat,
+                   TopOpeBRepDS_DataStructure&       DStr,
+@@ -472,7 +492,11 @@ bool ChFi3d_SearchFD(TopOpeBRepDS_DataStructure&       DStr,
+                      int&                              jf1,
+                      int&                              jf2);
+ 
+-void ChFi3d_Parameters(const occ::handle<Geom_Surface>& S, const gp_Pnt& p3d, double& u, double& v);
++void ChFi3d_Parameters(const occ::handle<Geom_Surface>& S,
++                       const gp_Pnt&                    p3d,
++                       double&                          u,
++                       double&                          v,
++                       bool                             theUseClosest = false);
+ 
+ void ChFi3d_TrimCurve(const occ::handle<Geom_Curve>&  gc,
+                       const gp_Pnt&                   FirstP,
+diff --git a/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder_2.cxx b/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder_2.cxx
+index 535877902dc04d9a8a5c03850f9f8494453df850..5f2d93cb84a6426aae34ba9a7968ff23893caf07 100644
+--- a/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder_2.cxx
++++ b/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder_2.cxx
+@@ -1524,18 +1524,7 @@ bool ChFi3d_Builder::StartSol(
+     }
+     else if (!Fv.IsNull())
+     {
+-      c1obstacle = true;
+-      if (!Vref.IsNull())
+-      {
+-        for (TopExp_Explorer ex(anArcEdge, TopAbs_VERTEX); ex.More(); ex.Next())
+-        {
+-          if (ex.Current().IsSame(Vref))
+-          {
+-            c1obstacle = false;
+-            break;
+-          }
+-        }
+-      }
++      c1obstacle = !ChFi3d_ContainsSubShape(anArcEdge, Vref);
+       if (c1obstacle)
+       {
+         if (HSref.IsNull() || HCref.IsNull())
+@@ -1899,20 +1888,17 @@ static void ChFi3d_MakeExtremities(occ::handle<ChFiDS_Stripe>& Stripe,
+     const ChFiDS_CommonPoint&           CV2 = SDF->VertexFirstOnS2();
+     if (!CV1.Point().IsEqual(CV2.Point(), 0))
+     {
+-      ChFi3d_ComputeArete(
+-        CV1,
+-        SDF->InterferenceOnS1().PCurveOnSurf()->Value(SDF->InterferenceOnS1().FirstParameter()),
+-        CV2,
+-        SDF->InterferenceOnS2().PCurveOnSurf()->Value(SDF->InterferenceOnS2().FirstParameter()),
+-        DStr.Surface(SDF->Surf()).Surface(),
+-        C3d,
+-        Stripe->ChangeFirstPCurve(),
+-        Pardeb,
+-        Parfin,
+-        tol3d,
+-        tol2d,
+-        tolreached,
+-        0);
++      ChFi3d_ComputeArete(*SDF,
++                          DStr,
++                          true,
++                          1,
++                          C3d,
++                          Stripe->ChangeFirstPCurve(),
++                          Pardeb,
++                          Parfin,
++                          tol3d,
++                          tol2d,
++                          tolreached);
+       TopOpeBRepDS_Curve Crv(C3d, tolreached);
+       Stripe->ChangeFirstCurve(DStr.AddCurve(Crv));
+       Stripe->ChangeFirstParameters(Pardeb, Parfin);
+@@ -2015,21 +2001,17 @@ static void ChFi3d_MakeExtremities(occ::handle<ChFiDS_Stripe>& Stripe,
+                           plane);
+       if (!plane)
+       {
+-        ChFi3d_ComputeArete(cpdeb1,
+-                            SDdeb->InterferenceOnS1().PCurveOnSurf()->Value(
+-                              SDdeb->InterferenceOnS1().FirstParameter()),
+-                            cpdeb2,
+-                            SDdeb->InterferenceOnS2().PCurveOnSurf()->Value(
+-                              SDdeb->InterferenceOnS2().FirstParameter()),
+-                            DStr.Surface(SDdeb->Surf()).Surface(),
++        ChFi3d_ComputeArete(*SDdeb,
++                            DStr,
++                            true,
++                            1,
+                             C3d,
+                             Stripe->ChangeFirstPCurve(),
+                             Pardeb,
+                             Parfin,
+                             tol3d,
+                             tol2d,
+-                            tolreached,
+-                            0);
++                            tolreached);
+       }
+       TopOpeBRepDS_Curve Crv(C3d, tolreached);
+       Stripe->ChangeFirstCurve(DStr.AddCurve(Crv));
+@@ -2107,21 +2089,17 @@ static void ChFi3d_MakeExtremities(occ::handle<ChFiDS_Stripe>& Stripe,
+                           plane);
+       if (!plane)
+       {
+-        ChFi3d_ComputeArete(cpfin1,
+-                            SDfin->InterferenceOnS1().PCurveOnSurf()->Value(
+-                              SDfin->InterferenceOnS1().LastParameter()),
+-                            cpfin2,
+-                            SDfin->InterferenceOnS2().PCurveOnSurf()->Value(
+-                              SDfin->InterferenceOnS2().LastParameter()),
+-                            DStr.Surface(SDfin->Surf()).Surface(),
++        ChFi3d_ComputeArete(*SDfin,
++                            DStr,
++                            false,
++                            1,
+                             C3d,
+                             Stripe->ChangeLastPCurve(),
+                             Pardeb,
+                             Parfin,
+                             tol3d,
+                             tol2d,
+-                            tolreached,
+-                            0);
++                            tolreached);
+       }
+       TopOpeBRepDS_Curve Crv(C3d, tolreached);
+       Stripe->ChangeLastCurve(DStr.AddCurve(Crv));
+@@ -2629,17 +2607,49 @@ void ChFi3d_Builder::PerformSetOfSurfOnElSpine(const occ::handle<ChFiDS_ElSpine>
+                      Vref);
+     }
+ 
++    // Continue a numerical blend on the original support through an early wall contact.
++    // The cut is made later against the bounded wall, with the other rail still on its support.
++    TopoDS_Face aWall;
++    const int   aBlockedSide = Ok1 ? 2 : 1;
++    bool        toContinue   = !Simul && Ok1 != Ok2 && !ref.IsNull() && ref->IndexOfS1() > 0
++                               && ref->IndexOfS2() > 0
++                               && FindWallAtRailEnd(Spine, *ref, !forward, aBlockedSide, aWall);
++    if (toContinue)
++    {
++      const auto& anEnd          = forward ? Spine->LastVertex() : Spine->FirstVertex();
++      const auto* aCornerStripes = myVDataMap.Seek(anEnd);
++      const int aGuideIndex = Spine->Index(0.5 * (ref->FirstSpineParam() + ref->LastSpineParam()));
++      const BRepAdaptor_Surface aSide1(TopoDS::Face(DStr.Shape(ref->IndexOfS1())));
++      const BRepAdaptor_Surface aSide2(TopoDS::Face(DStr.Shape(ref->IndexOfS2())));
++      toContinue = aCornerStripes != nullptr && aCornerStripes->Extent() == 1
++                   && aCornerStripes->First() == Stripe
++                   && !ChFi3d_KParticular(Spine, aGuideIndex, aSide1, aSide2);
++    }
++    if (toContinue)
++    {
++      const auto& aSupport = Ok1 ? HS2 : HS1;
++      aSupport->Initialize(aSupport->Face(), false);
++      const auto aSurface  = aSupport->GeomSurfaceOriginal();
++      const auto aLocation = aSupport->Trsf();
++      aSupport->Load(aSurface,
++                     aSurface->IsUPeriodic() ? aSupport->FirstUParameter() : -Precision::Infinite(),
++                     aSurface->IsUPeriodic() ? aSupport->LastUParameter() : Precision::Infinite(),
++                     aSurface->IsVPeriodic() ? aSupport->FirstVParameter() : -Precision::Infinite(),
++                     aSurface->IsVPeriodic() ? aSupport->LastVParameter() : Precision::Infinite(),
++                     aLocation);
++    }
++
+     // No more connected faces. Construction of the tangent plane to continue the path
+     // till the output on the other face.
+     if ((!Ok1 && HC1.IsNull()) || (!Ok2 && HC2.IsNull()))
+     {
+       if ((intf && !forward) || (intl && forward))
+       {
+-        if (!Ok1)
++        if (!Ok1 && !toContinue)
+         {
+           ChFi3d_BuildPlane(DStr, HS1, pp1, ref, !forward, 1);
+         }
+-        if (!Ok2)
++        if (!Ok2 && !toContinue)
+         {
+           ChFi3d_BuildPlane(DStr, HS2, pp2, ref, !forward, 2);
+         }
+@@ -2929,8 +2939,21 @@ void ChFi3d_Builder::PerformSetOfSurfOnElSpine(const occ::handle<ChFiDS_ElSpine>
+     }
+     else
+     {
+-      const occ::handle<Adaptor3d_TopolTool>& aTT1 = It1; // to avoid ambiguity
+-      const occ::handle<Adaptor3d_TopolTool>& aTT2 = It2; // to avoid ambiguity
++      occ::handle<Adaptor3d_TopolTool> aTT1 = It1, aTT2 = It2;
++      int                              aRawFirst = 0, aRawLast = 0;
++      if (toContinue)
++      {
++        (Ok1 ? aTT2 : aTT1) = new Adaptor3d_TopolTool();
++        Last = forward ? Spine->LastParameter(Spine->NbEdges()) : Spine->FirstParameter(1);
++        if (forward)
++        {
++          Guide.LastParameter(Last);
++        }
++        else
++        {
++          Guide.FirstParameter(Last);
++        }
++      }
+       CallPerformSurf(Stripe,
+                       Simul,
+                       SeqSD,
+@@ -2958,8 +2981,8 @@ void ChFi3d_Builder::PerformSetOfSurfOnElSpine(const occ::handle<ChFiDS_ElSpine>
+                       RecS1,
+                       RecS2,
+                       Soldep,
+-                      intf,
+-                      intl,
++                      toContinue ? aRawFirst : intf,
++                      toContinue ? aRawLast : intl,
+                       HS1,
+                       HS2);
+       decroch1 = decroch2 = false;
+@@ -3031,13 +3054,13 @@ void ChFi3d_Builder::PerformSetOfSurfOnElSpine(const occ::handle<ChFiDS_ElSpine>
+         }
+       }
+ 
+-      if (!Ok1 && !obstacleon1)
++      if (!Ok1 && !obstacleon1 && !toContinue)
+       {
+         // clean infos on the plane of extension.
+         ChFi3d_Purge(Stripe, SD, ref->Vertex(!forward, 1), !forward, 1, intf, intl);
+       }
+ 
+-      if (!Ok2 && !obstacleon2)
++      if (!Ok2 && !obstacleon2 && !toContinue)
+       {
+         // clean infos on the plane of extension.
+         ChFi3d_Purge(Stripe, SD, ref->Vertex(!forward, 2), !forward, 2, intf, intl);
+@@ -3122,12 +3145,41 @@ void ChFi3d_Builder::PerformSetOfSurfOnElSpine(const occ::handle<ChFiDS_ElSpine>
+ 
+ //=================================================================================================
+ 
++occ::handle<ChFiDS_SurfData> ChFi3d_Builder::ComputeKPart(
++  const ChFiDS_Stripe&                    theStripe,
++  int                                     theEdge,
++  const occ::handle<BRepAdaptor_Surface>& theSupport1,
++  const occ::handle<BRepAdaptor_Surface>& theSupport2)
++{
++  auto anOr1 = theSupport1->Face().Orientation();
++  auto anOr2 = theSupport2->Face().Orientation();
++  ChFi3d::NextSide(anOr1,
++                   anOr2,
++                   theStripe.OrientationOnFace1(),
++                   theStripe.OrientationOnFace2(),
++                   theStripe.Choix());
++  occ::handle<ChFiDS_SurfData> aPatch = new ChFiDS_SurfData();
++  if (!ChFiKPart_ComputeData::Compute(myDS->ChangeDS(),
++                                      aPatch,
++                                      theSupport1,
++                                      theSupport2,
++                                      anOr1,
++                                      anOr2,
++                                      theStripe.Spine(),
++                                      theEdge))
++  {
++    aPatch.Nullify();
++  }
++  return aPatch;
++}
++
++//=================================================================================================
++
+ void ChFi3d_Builder::PerformSetOfKPart(occ::handle<ChFiDS_Stripe>& Stripe, const bool Simul)
+ {
+-  TopOpeBRepDS_DataStructure&      DStr  = myDS->ChangeDS();
+   occ::handle<ChFiDS_Spine>&       Spine = Stripe->ChangeSpine();
+   occ::handle<BRepAdaptor_Surface> HS1, HS2;
+-  TopAbs_Orientation               Or1, Or2, RefOr1, RefOr2;
++  TopAbs_Orientation               RefOr1, RefOr2;
+   int                              RefChoix;
+ 
+   // initialization of the stripe.
+@@ -3177,27 +3229,21 @@ void ChFi3d_Builder::PerformSetOfKPart(occ::handle<ChFiDS_Stripe>& Stripe, const
+     {
+       intf = ((iedge == 1) && !Spine->IsPeriodic());
+       intl = ((iedge == Spine->NbEdges()) && !Spine->IsPeriodic());
+-      Or1  = HS1->Face().Orientation();
+-      Or2  = HS2->Face().Orientation();
+-      ChFi3d::NextSide(Or1, Or2, RefOr1, RefOr2, RefChoix);
+       const occ::handle<Adaptor3d_Surface>& HSon1 = HS1; // to avoid ambiguity
+       const occ::handle<Adaptor3d_Surface>& HSon2 = HS2; // to avoid ambiguity
+       It1->Initialize(HSon1);
+       It2->Initialize(HSon2);
+ 
+-      occ::handle<ChFiDS_SurfData>                       SD = new ChFiDS_SurfData();
+       NCollection_Sequence<occ::handle<ChFiDS_SurfData>> LSD;
++      const auto SD = ComputeKPart(*Stripe, iedge, HS1, HS2);
+ 
+-      if (!ChFiKPart_ComputeData::Compute(DStr, SD, HS1, HS2, Or1, Or2, Spine, iedge))
+-      {
+-      }
+-      else if (!SplitKPart(SD, LSD, Spine, iedge, HS1, It1, HS2, It2, intf, intl))
++      if (!SD.IsNull() && SplitKPart(SD, LSD, Spine, iedge, HS1, It1, HS2, It2, intf, intl))
+       {
+-        LSD.Clear();
++        iedgelastkpart = iedge;
+       }
+       else
+       {
+-        iedgelastkpart = iedge;
++        LSD.Clear();
+       }
+       if (Spine->IsPeriodic())
+       { // debug provisory for SD that arrive in disorder.
+diff --git a/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder_C1.cxx b/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder_C1.cxx
+index 1729e53cc1eb446c5943a1b8ed82d3d2621f44fc..87d28d13900f1e971f703d10c189b048ec1753f0 100644
+--- a/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder_C1.cxx
++++ b/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder_C1.cxx
+@@ -26,6 +26,8 @@
+ //  Modified by skv - Mon Jun  7 18:38:57 2004 OCC5898
+ //  Modified by skv - Thu Aug 21 11:55:58 2008 OCC20222
+ 
++#include <IntCurvesFace_Intersector.hxx>
++#include <GeomAPI_ProjectPointOnCurve.hxx>
+ #include <Adaptor2d_Curve2d.hxx>
+ #include <Blend_FuncInv.hxx>
+ #include <BRepAlgo_NormalProjection.hxx>
+@@ -103,6 +105,8 @@
+ #include <TopOpeBRepDS_Interference.hxx>
+ #include <TopOpeBRepDS_Point.hxx>
+ #include <TopOpeBRepDS_SolidSurfaceInterference.hxx>
++
++#include <cmath>
+ #include <TopOpeBRepDS_Surface.hxx>
+ #include <TopOpeBRepDS_SurfaceCurveInterference.hxx>
+ #include <TopOpeBRepDS_Transition.hxx>
+@@ -482,70 +486,52 @@ static void ComputeCurve2d(const occ::handle<Geom_Curve>& Ct,
+ 
+ //=================================================================================================
+ 
+-static void ChFi3d_Recale(const BRepAdaptor_Surface& Bs,
+-                          gp_Pnt2d&                  p1,
+-                          gp_Pnt2d&                  p2,
+-                          const bool                 refon1)
++static double ChFi3d_RecaleParameter(double theValue, double theReference, double thePeriod)
+ {
+-  occ::handle<Geom_Surface>                   surf = Bs.GeomSurfaceOriginal();
+-  occ::handle<Geom_RectangularTrimmedSurface> ts =
+-    occ::down_cast<Geom_RectangularTrimmedSurface>(surf);
+-  if (!ts.IsNull())
++  const double aDelta = theValue - theReference;
++  return std::abs(aDelta) > 0.5 * thePeriod ? theValue - std::copysign(thePeriod, aDelta)
++                                            : theValue;
++}
++
++static gp_Pnt2d ChFi3d_Recale(const occ::handle<Geom_Surface>& theSurface,
++                              const gp_Pnt2d&                  thePoint,
++                              const gp_Pnt2d&                  theReference)
++{
++  const auto aTrimmed = occ::down_cast<Geom_RectangularTrimmedSurface>(theSurface);
++  const auto aSurface = aTrimmed.IsNull() ? theSurface : aTrimmed->BasisSurface();
++  gp_Pnt2d   aResult  = thePoint;
++  if (aSurface->IsUPeriodic())
+   {
+-    surf = ts->BasisSurface();
++    aResult.SetX(ChFi3d_RecaleParameter(thePoint.X(), theReference.X(), aSurface->UPeriod()));
+   }
+-  if (surf->IsUPeriodic())
++  if (aSurface->IsVPeriodic())
+   {
+-    double u1 = p1.X(), u2 = p2.X();
+-    double uper = surf->UPeriod();
+-    if (fabs(u2 - u1) > 0.5 * uper)
+-    {
+-      if (u2 < u1 && refon1)
+-      {
+-        u2 += uper;
+-      }
+-      else if (u2 < u1 && !refon1)
+-      {
+-        u1 -= uper;
+-      }
+-      else if (u1 < u2 && refon1)
+-      {
+-        u2 -= uper;
+-      }
+-      else if (u1 < u2 && !refon1)
+-      {
+-        u1 += uper;
+-      }
+-    }
+-    p1.SetX(u1);
+-    p2.SetX(u2);
+-  }
+-  if (surf->IsVPeriodic())
+-  {
+-    double v1 = p1.Y(), v2 = p2.Y();
+-    double vper = surf->VPeriod();
+-    if (fabs(v2 - v1) > 0.5 * vper)
+-    {
+-      if (v2 < v1 && refon1)
+-      {
+-        v2 += vper;
+-      }
+-      else if (v2 < v1 && !refon1)
+-      {
+-        v1 -= vper;
+-      }
+-      else if (v1 < v2 && refon1)
+-      {
+-        v2 -= vper;
+-      }
+-      else if (v1 < v2 && !refon1)
+-      {
+-        v1 += vper;
+-      }
+-    }
+-    p1.SetY(v1);
+-    p2.SetY(v2);
++    aResult.SetY(ChFi3d_RecaleParameter(thePoint.Y(), theReference.Y(), aSurface->VPeriod()));
+   }
++  return aResult;
++}
++
++static void ChFi3d_Recale(const BRepAdaptor_Surface& Bs, gp_Pnt2d& p1, gp_Pnt2d& p2, bool refon1)
++{
++  auto& aPoint = refon1 ? p2 : p1;
++  aPoint       = ChFi3d_Recale(Bs.GeomSurfaceOriginal(), aPoint, refon1 ? p1 : p2);
++}
++
++static void SetIntersectionParameters(const gp_Pnt2d&             theOnFirst,
++                                      const gp_Pnt2d&             theOnSecond,
++                                      NCollection_Array1<double>& theParameters)
++{
++  theOnFirst.Coord(theParameters(1), theParameters(2));
++  theOnSecond.Coord(theParameters(3), theParameters(4));
++}
++
++static void BoundFaceBetween(BRepAdaptor_Surface& theSurface,
++                             const gp_Pnt2d&      theFirst,
++                             const gp_Pnt2d&      theLast)
++{
++  double aUMin, aUMax, aVMin, aVMax;
++  ChFi3d_Boite(theFirst, theLast, aUMin, aUMax, aVMin, aVMax);
++  ChFi3d_BoundFac(theSurface, aUMin, aUMax, aVMin, aVMax);
+ }
+ 
+ //=======================================================================
+@@ -976,18 +962,10 @@ void ChFi3d_Builder::PerformOneCorner(const int Index, const bool thePrepareOnSa
+       ChFi3d_Recale(Bs, pfac1, pfac2, (IFadArc == 1));
+     }
+ 
+-    Pardeb(1) = pfil1.X();
+-    Pardeb(2) = pfil1.Y();
+-    Pardeb(3) = pfac1.X();
+-    Pardeb(4) = pfac1.Y();
+-    Parfin(1) = pfil2.X();
+-    Parfin(2) = pfil2.Y();
+-    Parfin(3) = pfac2.X();
+-    Parfin(4) = pfac2.Y();
++    SetIntersectionParameters(pfil1, pfac1, Pardeb);
++    SetIntersectionParameters(pfil2, pfac2, Parfin);
+ 
+-    double uu1, uu2, vv1, vv2;
+-    ChFi3d_Boite(pfac1, pfac2, uu1, uu2, vv1, vv2);
+-    ChFi3d_BoundFac(Bs, uu1, uu2, vv1, vv2);
++    BoundFaceBetween(Bs, pfac1, pfac2);
+ 
+     if (!ChFi3d_ComputeCurves(HGs, HBs, Pardeb, Parfin, Cc, Ps, Pc, tolapp3d, tol2d, tolreached))
+     {
+@@ -1470,19 +1448,10 @@ void ChFi3d_Builder::PerformOneCorner(const int Index, const bool thePrepareOnSa
+     pv2 = p2dbout;
+     ChFi3d_Recale(Bs, pv1, pv2, true);
+     NCollection_Array1<double> Pardeb(1, 4), Parfin(1, 4);
+-    Pardeb(1) = pop1.X();
+-    Pardeb(2) = pop1.Y();
+-    Pardeb(3) = pv1.X();
+-    Pardeb(4) = pv1.Y();
+-    Parfin(1) = pop2.X();
+-    Parfin(2) = pop2.Y();
+-    Parfin(3) = pv2.X();
+-    Parfin(4) = pv2.Y();
+-    double uu1, uu2, vv1, vv2;
+-    ChFi3d_Boite(pv1, pv2, uu1, uu2, vv1, vv2);
+-    ChFi3d_BoundFac(Bs, uu1, uu2, vv1, vv2);
+-    ChFi3d_Boite(pop1, pop2, uu1, uu2, vv1, vv2);
+-    ChFi3d_BoundFac(Bop, uu1, uu2, vv1, vv2);
++    SetIntersectionParameters(pop1, pv1, Pardeb);
++    SetIntersectionParameters(pop2, pv2, Parfin);
++    BoundFaceBetween(Bs, pv1, pv2);
++    BoundFaceBetween(Bop, pop1, pop2);
+ 
+     occ::handle<Geom_Curve>   zob3d;
+     occ::handle<Geom2d_Curve> zob2dop, zob2dv;
+@@ -1737,60 +1706,6 @@ static void cherche_edge1(const TopoDS_Face& F1, const TopoDS_Face& F2, TopoDS_E
+   }
+ }
+ 
+-//=======================================================================
+-// function : containV
+-// purpose  : return true if vertex V belongs to F1
+-//=======================================================================
+-
+-static bool containV(const TopoDS_Face& F1, const TopoDS_Vertex& V)
+-{
+-  int                                                           i;
+-  TopoDS_Vertex                                                 Vcur;
+-  bool                                                          trouve  = false;
+-  bool                                                          contain = false;
+-  NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> MapV;
+-  TopExp::MapShapes(F1, TopAbs_VERTEX, MapV);
+-  for (i = 1; i <= MapV.Extent() && !trouve; i++)
+-  {
+-    TopoDS_Shape aLocalShape = TopoDS_Shape(MapV(i));
+-    Vcur                     = TopoDS::Vertex(aLocalShape);
+-    //	Vcur=TopoDS::Vertex(TopoDS_Shape (MapV(i)));
+-    if (Vcur.IsSame(V))
+-    {
+-      contain = true;
+-      trouve  = true;
+-    }
+-  }
+-  return contain;
+-}
+-
+-//=======================================================================
+-// function : containE
+-// purpose  : return true if edge E belongs to F1
+-//=======================================================================
+-
+-static bool containE(const TopoDS_Face& F1, const TopoDS_Edge& E)
+-{
+-  int                                                           i;
+-  TopoDS_Edge                                                   Ecur;
+-  bool                                                          trouve  = false;
+-  bool                                                          contain = false;
+-  NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> MapE;
+-  TopExp::MapShapes(F1, TopAbs_EDGE, MapE);
+-  for (i = 1; i <= MapE.Extent() && !trouve; i++)
+-  {
+-    TopoDS_Shape aLocalShape = TopoDS_Shape(MapE(i));
+-    Ecur                     = TopoDS::Edge(aLocalShape);
+-    //	Ecur=TopoDS::Edge(TopoDS_Shape (MapE(i)));
+-    if (Ecur.IsSame(E))
+-    {
+-      contain = true;
+-      trouve  = true;
+-    }
+-  }
+-  return contain;
+-}
+-
+ //=======================================================================
+ // function : IsShrink
+ // purpose  : check if U (if <isU>==True) or V of points of <PC> is within
+@@ -2186,7 +2101,7 @@ void ChFi3d_Builder::PerformIntersectionAtEnd(const int Index)
+     for (It3.Initialize(myVEMap(V)); It3.More() && !trouve; It3.Next())
+     {
+       E = TopoDS::Edge(It3.Value());
+-      if (!E.IsSame(Edge[0]) && (containE(F1, E)))
++      if (!E.IsSame(Edge[0]) && (ChFi3d_ContainsSubShape(F1, E)))
+       {
+         trouve = true;
+       }
+@@ -2239,7 +2154,7 @@ void ChFi3d_Builder::PerformIntersectionAtEnd(const int Index)
+     for (It3.Initialize(myVEMap(V)); It3.More() && !trouve; It3.Next())
+     {
+       E = TopoDS::Edge(It3.Value());
+-      if (!E.IsSame(Edge[2]) && (containE(F2, E)))
++      if (!E.IsSame(Edge[2]) && (ChFi3d_ContainsSubShape(F2, E)))
+       {
+         trouve = true;
+       }
+@@ -3117,18 +3032,10 @@ void ChFi3d_Builder::PerformIntersectionAtEnd(const int Index)
+     //       pfac2.SetX(xx2);
+     //     }
+ 
+-    Pardeb(1) = pfil1.X();
+-    Pardeb(2) = pfil1.Y();
+-    Pardeb(3) = pfac1.X();
+-    Pardeb(4) = pfac1.Y();
+-    Parfin(1) = pfil2.X();
+-    Parfin(2) = pfil2.Y();
+-    Parfin(3) = pfac2.X();
+-    Parfin(4) = pfac2.Y();
++    SetIntersectionParameters(pfil1, pfac1, Pardeb);
++    SetIntersectionParameters(pfil2, pfac2, Parfin);
+ 
+-    double uu1, uu2, vv1, vv2;
+-    ChFi3d_Boite(pfac1, pfac2, uu1, uu2, vv1, vv2);
+-    ChFi3d_BoundFac(Bs, uu1, uu2, vv1, vv2);
++    BoundFaceBetween(Bs, pfac1, pfac2);
+ 
+     //////////////////////////////////////////////////////////////////////
+     // calculate intersections face - fillet
+@@ -3272,11 +3179,11 @@ void ChFi3d_Builder::PerformIntersectionAtEnd(const int Index)
+       {
+         V1 = TopExp::FirstVertex(Edge[nb]);
+         V2 = TopExp::LastVertex(Edge[nb]);
+-        if (containV(F1, V1) || containV(F2, V1))
++        if (ChFi3d_ContainsSubShape(F1, V1) || ChFi3d_ContainsSubShape(F2, V1))
+         {
+           ori = TopAbs_FORWARD;
+         }
+-        else if (containV(F1, V2) || containV(F2, V2))
++        else if (ChFi3d_ContainsSubShape(F1, V2) || ChFi3d_ContainsSubShape(F2, V2))
+         {
+           ori = TopAbs_REVERSED;
+         }
+@@ -3285,7 +3192,7 @@ void ChFi3d_Builder::PerformIntersectionAtEnd(const int Index)
+           throw Standard_Failure("IntersectionAtEnd : pb orientation");
+         }
+ 
+-        if (containV(F1, V1) && containV(F1, V2))
++        if (ChFi3d_ContainsSubShape(F1, V1) && ChFi3d_ContainsSubShape(F1, V2))
+         {
+           dist1 = (BRep_Tool::Pnt(V1)).Distance(BRep_Tool::Pnt(Vtx));
+           dist2 = (BRep_Tool::Pnt(V2)).Distance(BRep_Tool::Pnt(Vtx));
+@@ -3298,7 +3205,7 @@ void ChFi3d_Builder::PerformIntersectionAtEnd(const int Index)
+             ori = TopAbs_REVERSED;
+           }
+         }
+-        if (containV(F2, V1) && containV(F2, V2))
++        if (ChFi3d_ContainsSubShape(F2, V1) && ChFi3d_ContainsSubShape(F2, V2))
+         {
+           dist1 = (BRep_Tool::Pnt(V1)).Distance(BRep_Tool::Pnt(Vtx));
+           dist2 = (BRep_Tool::Pnt(V2)).Distance(BRep_Tool::Pnt(Vtx));
+@@ -3770,6 +3677,389 @@ void ChFi3d_Builder::PerformIntersectionAtEnd(const int Index)
+ 
+ //  Modified by Sergey KHROMOV - Thu Apr 11 12:23:40 2002 Begin
+ 
++//=================================================================================================
++
++bool ChFi3d_Builder::FindWallAtRailEnd(const occ::handle<ChFiDS_Spine>& theSpine,
++                                       const ChFiDS_SurfData&           thePatch,
++                                       const bool                       theFirst,
++                                       const int                        theSide,
++                                       TopoDS_Face&                     theWall) const
++{
++  const int   aSupportIndex = thePatch.Index(theSide);
++  const auto& aPoint        = thePatch.Vertex(theFirst, theSide);
++  const auto& anEnd         = theFirst ? theSpine->FirstVertex() : theSpine->LastVertex();
++  if (aSupportIndex <= 0 || !aPoint.IsOnArc()
++      || (aPoint.IsVertex() && aPoint.Vertex().IsSame(anEnd))
++      || !ChFi3d_ContainsSubShape(aPoint.Arc(), anEnd))
++  {
++    return false;
++  }
++  theWall.Nullify();
++  return !SearchFace(theSpine, aPoint, TopoDS::Face(myDS->Shape(aSupportIndex)), theWall)
++         && !theWall.IsNull();
++}
++
++//=================================================================================================
++
++bool ChFi3d_Builder::PerformWallTrim(const int theIndex)
++{
++  const auto& aStripe = myVDataMap(theIndex).First();
++  const auto& aSpine  = aStripe->Spine();
++
++  int         aSense       = 0;
++  const int   anInd        = ChFi3d_IndexOfSurfData(myVDataMap.FindKey(theIndex), aStripe, aSense);
++  const bool  isFirst      = aSense == 1;
++  auto&       aSeqSurfData = aStripe->ChangeSetOfSurfData()->ChangeSequence();
++  const auto& anEndPatch   = aSeqSurfData(anInd);
++  if (anEndPatch->Vertex(isFirst, 1).Point().IsEqual(anEndPatch->Vertex(isFirst, 2).Point(), 0.0))
++  {
++    return false;
++  }
++  auto&       DStr = myDS->ChangeDS();
++  TopoDS_Face aFace;
++  int         aPriorIndex = 0, aBlockedSide = 0;
++  const int   aStep = isFirst ? -1 : 1;
++
++  // The rail has ended on an edge of the corner while another patch continues.
++  for (int i = isFirst ? aSeqSurfData.Length() : 1; i != anInd && !aPriorIndex; i += aStep)
++  {
++    const auto& aPatch = aSeqSurfData(i);
++    if (aPatch->IndexOfS1() <= 0 || aPatch->IndexOfS2() <= 0)
++    {
++      continue;
++    }
++    for (const int aSide : {1, 2})
++    {
++      if (FindWallAtRailEnd(aSpine, *aPatch, isFirst, aSide, aFace))
++      {
++        aPriorIndex  = i;
++        aBlockedSide = aSide;
++        break;
++      }
++    }
++  }
++  if (aPriorIndex == 0)
++  {
++    return false;
++  }
++  const double aTol3d = tolapp3d;
++
++  auto                                               aPrior = aSeqSurfData.Value(aPriorIndex);
++  NCollection_Sequence<occ::handle<ChFiDS_SurfData>> aNativeTail;
++  for (int i = aPriorIndex + aStep; i > 0 && i <= aSeqSurfData.Length(); i += aStep)
++  {
++    const auto& aCandidate = aSeqSurfData(i);
++    if (aCandidate->IndexOfS1() > 0 && aCandidate->IndexOfS2() > 0
++        && aCandidate->LastSpineParam() >= aSpine->FirstParameter(1) - tolesp
++        && aCandidate->FirstSpineParam() <= aSpine->LastParameter(aSpine->NbEdges()) + tolesp)
++    {
++      aNativeTail.Append(aCandidate);
++    }
++  }
++  if (isFirst)
++  {
++    aSeqSurfData.Remove(1, aPriorIndex - 1);
++  }
++  else
++  {
++    aSeqSurfData.Remove(aPriorIndex + 1, aSeqSurfData.Length());
++  }
++  const auto aWallGeometry = BRep_Tool::Surface(aFace);
++  auto       aGuideOf      = [&](const ChFiDS_SurfData& thePatch) {
++    return aSpine->Index(0.5 * (thePatch.FirstSpineParam() + thePatch.LastSpineParam()));
++  };
++  const int aFirstGuide = aGuideOf(*aPrior);
++  const int aLastGuide  = isFirst ? 1 : aSpine->NbEdges();
++
++  const auto& aWallContact = aPrior->Vertex(isFirst, aBlockedSide);
++
++  auto aWallUV = [&](const ChFiDS_CommonPoint& aPoint) {
++    double     f, l;
++    const auto aPC = BRep_Tool::CurveOnSurface(aPoint.Arc(), aFace, f, l);
++    if (aPC.IsNull())
++      throw Standard_Failure("Blend wall contact has no pcurve");
++    return aPC->Value(aPoint.ParameterOnArc());
++  };
++  const int                               aKeptSide = 3 - aBlockedSide;
++  occ::handle<BRepTopAdaptor_TopolTool>   aBounded  = new BRepTopAdaptor_TopolTool();
++  occ::handle<Adaptor3d_TopolTool>        anOpen    = new Adaptor3d_TopolTool();
++  const occ::handle<Adaptor3d_TopolTool>& aKeptTool = aBounded;
++  auto aPartOnRemainingSupport = [&](int    theGuide,
++                                     double theStart) -> occ::handle<ChFiDS_SurfData> {
++    occ::handle<BRepAdaptor_Surface> aSupport1, aSupport2;
++    ConexFaces(aSpine, theGuide, aSupport1, aSupport2);
++    const auto aPart = ChFi3d_KParticular(aSpine, theGuide, *aSupport1, *aSupport2)
++                         ? ComputeKPart(*aStripe, theGuide, aSupport1, aSupport2)
++                         : occ::handle<ChFiDS_SurfData>();
++    if (aPart.IsNull())
++      throw Standard_Failure("Cannot recover the native blend geometry");
++    const occ::handle<Adaptor3d_Surface>& aKeptSupport = aKeptSide == 1 ? aSupport1 : aSupport2;
++    aBounded->Initialize(aKeptSupport);
++    bool                                               aFirst = false, aLast = false;
++    NCollection_Sequence<occ::handle<ChFiDS_SurfData>> aParts;
++    if (!SplitKPart(aPart,
++                    aParts,
++                    aSpine,
++                    theGuide,
++                    aSupport1,
++                    aKeptSide == 1 ? aKeptTool : anOpen,
++                    aSupport2,
++                    aKeptSide == 2 ? aKeptTool : anOpen,
++                    aFirst,
++                    aLast))
++    {
++      throw Standard_Failure("Cannot bound blend on its remaining support");
++    }
++    for (const auto& aCandidate : aParts)
++    {
++      if (aCandidate->FirstSpineParam() <= theStart + tolesp
++          && aCandidate->LastSpineParam() >= theStart - tolesp
++          && (isFirst ? aCandidate->FirstSpineParam() < theStart - tolesp
++                      : aCandidate->LastSpineParam() > theStart + tolesp))
++      {
++        return aCandidate;
++      }
++    }
++    throw Standard_Failure("Blend rail does not continue on the remaining support");
++  };
++  auto aRailParameter = [&](const ChFiDS_SurfData& thePatch, const gp_Pnt& thePoint) {
++    const auto&                 aRail  = thePatch.Interference(aKeptSide);
++    const auto                  aCurve = DStr.Curve(aRail.LineIndex()).Curve();
++    GeomAPI_ProjectPointOnCurve aProjection(thePoint, aCurve);
++    if (!aProjection.NbPoints() || aProjection.LowerDistance() > tolapp3d)
++      throw Standard_Failure("Cannot connect consecutive blend patches");
++    const double aParameter = aProjection.LowerDistanceParameter();
++    if (!aCurve->IsPeriodic())
++    {
++      return aParameter;
++    }
++    const double aReference  = aRail.Parameter(isFirst);
++    const double aHalfPeriod = 0.5 * aCurve->Period();
++    return ElCLib::InPeriod(aParameter, aReference - aHalfPeriod, aReference + aHalfPeriod);
++  };
++
++  const int aWallId = DStr.AddShape(aFace);
++  // Keep endpoints in the wall's parametric chart to preserve the split face.
++  gp_Pnt2d aWallFrom      = aWallUV(aWallContact);
++  gp_Pnt   aWallFromPoint = aWallContact.Point();
++  gp_Pnt2d aPatchWallFrom = aPrior->Interference(aBlockedSide)
++                              .PCurveOnSurf()
++                              ->Value(aPrior->Interference(aBlockedSide).Parameter(isFirst));
++
++  NCollection_Sequence<occ::handle<ChFiDS_SurfData>> aTail;
++
++  auto aAppendWallPatch = [&](const occ::handle<ChFiDS_SurfData>& thePatch,
++                              const gp_Pnt2d&                     theWallTo,
++                              const gp_Pnt2d&                     thePatchTo,
++                              const gp_Pnt&                       theWallToPoint,
++                              const ChFiDS_CommonPoint&           theRailContact,
++                              double                              theRailParameter) {
++    const auto                       aGeom         = DStr.Surface(thePatch->Surf()).Surface();
++    occ::handle<BRepAdaptor_Surface> aWallSurface  = new BRepAdaptor_Surface(aFace);
++    occ::handle<GeomAdaptor_Surface> aPatchSurface = new GeomAdaptor_Surface(aGeom);
++    const auto                       aWallTo  = ChFi3d_Recale(aWallGeometry, theWallTo, aWallFrom);
++    const auto                       aPatchTo = ChFi3d_Recale(aGeom, thePatchTo, aPatchWallFrom);
++    BoundFaceBetween(*aWallSurface, aWallFrom, aWallTo);
++    double u0, u1, v0, v1;
++    ChFi3d_Boite(aPatchWallFrom, aPatchTo, u0, u1, v0, v1);
++    ChFi3d_BoundSrf(*aPatchSurface, u0, u1, v0, v1);
++    NCollection_Array1<double> aFrom(1, 4), aTo(1, 4);
++    SetIntersectionParameters(aWallFrom, aPatchWallFrom, aFrom);
++    SetIntersectionParameters(aWallTo, aPatchTo, aTo);
++    occ::handle<Geom_Curve>   aCurve;
++    occ::handle<Geom2d_Curve> aPCWall, aPCPatch;
++    double                    aTol;
++    if (!ChFi3d_ComputeCurves(aWallSurface,
++                              aPatchSurface,
++                              isFirst ? aTo : aFrom,
++                              isFirst ? aFrom : aTo,
++                              aCurve,
++                              aPCWall,
++                              aPCPatch,
++                              tolapp3d,
++                              tol2d,
++                              aTol))
++      throw Standard_Failure("Cannot intersect blend patch with the wall");
++    if (!aCurve->Value(aCurve->FirstParameter())
++           .IsEqual(isFirst ? theWallToPoint : aWallFromPoint, aTol3d)
++        || !aCurve->Value(aCurve->LastParameter())
++              .IsEqual(isFirst ? aWallFromPoint : theWallToPoint, aTol3d))
++    {
++      throw Standard_Failure("Blend wall intersection does not connect its ends");
++    }
++    const bool isFirstPatch = aTail.IsEmpty();
++    auto       aPart        = thePatch;
++    if (isFirstPatch)
++    {
++      // The first surface still has a rail on the original support.
++      aPart = new ChFiDS_SurfData();
++      aPart->Copy(thePatch);
++      thePatch->ChangeInterference(aKeptSide).SetParameter(theRailParameter, isFirst);
++      thePatch->ChangeVertex(isFirst, aKeptSide) = theRailContact;
++      aPart->ChangeInterference(aKeptSide).SetLineIndex(0);
++      aPart->ChangeInterference(aKeptSide).ChangePCurveOnFace().Nullify();
++      aPart->ChangeVertex(!isFirst, aKeptSide) = theRailContact;
++    }
++    aPart->ChangeInterference(aKeptSide).SetParameter(theRailParameter, isFirst);
++    aPart->ChangeVertex(isFirst, aKeptSide) = theRailContact;
++    const auto aWallSense                   = TopAbs::Compose(
++      TopAbs::Reverse(aPart->Interference(aKeptSide).Transition()),
++      TopAbs::Compose(DStr.Shape(aPart->Index(aKeptSide)).Orientation(), aFace.Orientation()));
++    if (aBlockedSide == 1)
++    {
++      aPart->ChangeIndexOfS1(aWallId);
++      aPart->SetIndexOfC1(0);
++    }
++    else
++    {
++      aPart->ChangeIndexOfS2(aWallId);
++      aPart->SetIndexOfC2(0);
++    }
++    auto& aWallRail = aPart->ChangeInterference(aBlockedSide);
++    aWallRail.SetInterference(DStr.AddCurve(TopOpeBRepDS_Curve(aCurve, aTol)),
++                              aWallSense,
++                              aPCWall,
++                              aPCPatch);
++    aWallRail.SetFirstParameter(aCurve->FirstParameter());
++    aWallRail.SetLastParameter(aCurve->LastParameter());
++    if (isFirstPatch)
++    {
++      aPart->ChangeVertex(!isFirst, aBlockedSide) = aWallContact;
++    }
++    else
++    {
++      aPart->ChangeVertex(!isFirst, aBlockedSide).Reset();
++      aPart->ChangeVertex(!isFirst, aBlockedSide).SetPoint(aWallFromPoint);
++    }
++    aPart->ChangeVertex(isFirst, aBlockedSide).Reset();
++    aPart->ChangeVertex(isFirst, aBlockedSide).SetPoint(theWallToPoint);
++    if (theRailContact.IsVertex() && theRailContact.Point().IsEqual(theWallToPoint, 0.0))
++    {
++      aPart->ChangeVertex(isFirst, aBlockedSide).SetVertex(theRailContact.Vertex());
++    }
++    if (isFirst)
++    {
++      aTail.Prepend(aPart);
++    }
++    else
++    {
++      aTail.Append(aPart);
++    }
++  };
++
++  auto aFinishAtWall = [&](const ChFiDS_CommonPoint& theContact, double theParameter) {
++    const int   anExitId = ChFi3d_IndexPointInDS(theContact, DStr);
++    const auto& aRail    = aPrior->Interference(aKeptSide);
++    aAppendWallPatch(aPrior,
++                     aWallUV(theContact),
++                     aRail.PCurveOnSurf()->Value(theParameter),
++                     theContact.Point(),
++                     theContact,
++                     theParameter);
++    // The two rails meet here. Preserve the split of the original edge
++    // even though the end section of the stripe has collapsed to one point.
++    ChFi3d_FilPointOnArc(DStr, theContact, DStr.AddShape(theContact.Arc()), anExitId);
++    aStripe->SetIndexPoint(anExitId, isFirst, 1);
++    aStripe->SetIndexPoint(anExitId, isFirst, 2);
++    aStripe->InDS(isFirst);
++    if (isFirst)
++    {
++      aSeqSurfData.Prepend(aTail);
++    }
++    else
++    {
++      aSeqSurfData.Append(aTail);
++    }
++  };
++
++  if (aFirstGuide == aLastGuide && aNativeTail.IsEmpty())
++  {
++    const auto aPart =
++      aPartOnRemainingSupport(aFirstGuide,
++                              isFirst ? aPrior->FirstSpineParam() : aPrior->LastSpineParam());
++    const auto& aContact = aPart->Vertex(isFirst, aKeptSide);
++    if (!aContact.IsOnArc() || !ChFi3d_ContainsSubShape(aFace, aContact.Arc()))
++      throw Standard_Failure("Blend wall cut does not connect both rails");
++    aFinishAtWall(aContact, aRailParameter(*aPrior, aContact.Point()));
++    return true;
++  }
++
++  IntCurvesFace_Intersector aWallCross(aFace, tolapp3d);
++  int                       aGuide = aFirstGuide;
++  for (;;)
++  {
++    const int aNativeGuide =
++      aNativeTail.IsEmpty() ? aLastGuide + aStep : aGuideOf(*aNativeTail.First());
++    if (aNativeGuide != aGuide)
++    {
++      aGuide += aStep;
++      if (aGuide == aLastGuide + aStep)
++      {
++        break;
++      }
++    }
++    occ::handle<ChFiDS_SurfData> aNext;
++    if (aNativeGuide == aGuide)
++    {
++      aNext = aNativeTail.First();
++      aNativeTail.Remove(1);
++    }
++    else
++    {
++      aNext = aPartOnRemainingSupport(aGuide,
++                                      isFirst ? aSpine->LastParameter(aGuide)
++                                              : aSpine->FirstParameter(aGuide));
++      myEVIMap.TryBound(aSpine->Edges(aGuide), NCollection_List<int>()).Append(aNext->Surf());
++    }
++    const auto&               aSeamContact = aNext->Vertex(!isFirst, aKeptSide);
++    const double              aPriorJoin   = aRailParameter(*aPrior, aSeamContact.Point());
++    const auto&               aJointOnRail = aSeamContact.Point();
++    occ::handle<Geom_Curve>   aSeam;
++    occ::handle<Geom2d_Curve> aSeamOnNext;
++    double                    aSeamStart, aSeamEnd, aSeamTol;
++    ChFi3d_ComputeArete(*aNext,
++                        DStr,
++                        !isFirst,
++                        aKeptSide,
++                        aSeam,
++                        aSeamOnNext,
++                        aSeamStart,
++                        aSeamEnd,
++                        tolapp3d,
++                        tol2d,
++                        aSeamTol);
++    const auto aSeamAdaptor =
++      occ::handle<GeomAdaptor_Curve>(new GeomAdaptor_Curve(aSeam, aSeamStart, aSeamEnd));
++    aWallCross.Perform(aSeamAdaptor, aSeamStart, aSeamEnd);
++    if (!aWallCross.IsDone() || !aWallCross.NbPnt())
++      throw Standard_Failure("Blend section misses the wall");
++    const bool   isSeamForward  = aSeam->Value(aSeamStart).IsEqual(aJointOnRail, aTol3d);
++    const int    anIntersection = isSeamForward ? 1 : aWallCross.NbPnt();
++    const double anEnd          = aWallCross.WParameter(anIntersection);
++    const auto   aWallJoint     = aWallCross.Pnt(anIntersection);
++    gp_Pnt2d     aWallJointUV(aWallCross.UParameter(anIntersection),
++                              aWallCross.VParameter(anIntersection));
++    const auto   aSeamPriorUV  = aPrior->Interference(aKeptSide).PCurveOnSurf()->Value(aPriorJoin);
++    const auto&  aPriorSurface = DStr.Surface(aPrior->Surf()).Surface();
++    double       aU, aV;
++    ChFi3d_Parameters(aPriorSurface, aWallJoint, aU, aV, true);
++    const auto aPatchWallTo = ChFi3d_Recale(aPriorSurface, gp_Pnt2d(aU, aV), aSeamPriorUV);
++    aAppendWallPatch(aPrior, aWallJointUV, aPatchWallTo, aWallJoint, aSeamContact, aPriorJoin);
++    aPrior                = aNext;
++    aWallFrom             = aWallJointUV;
++    aWallFromPoint        = aWallJoint;
++    aPatchWallFrom        = aSeamOnNext->Value(anEnd);
++    const auto& aNextRail = aNext->Interference(aKeptSide);
++    const auto& anExit    = aNext->Vertex(isFirst, aKeptSide);
++    if (anExit.IsOnArc() && ChFi3d_ContainsSubShape(aFace, anExit.Arc()))
++    {
++      aFinishAtWall(anExit, aNextRail.Parameter(isFirst));
++      return true;
++    }
++  }
++  throw Standard_Failure("Blend wall cut does not connect both rails");
++}
++
+ //=======================================================================
+ // function : PerformMoreSurfdata
+ // purpose  :  determine intersections at end on several surfdata
+@@ -3832,7 +4122,7 @@ void ChFi3d_Builder::PerformMoreSurfdata(const int Index)
+   {
+     anArc1 = TopoDS::Edge(anIter.Value());
+ 
+-    if (containE(aFace, anArc1))
++    if (ChFi3d_ContainsSubShape(aFace, anArc1))
+     {
+       isFound = true;
+     }
+@@ -3845,7 +4135,7 @@ void ChFi3d_Builder::PerformMoreSurfdata(const int Index)
+   {
+     anArc2 = TopoDS::Edge(anIter.Value());
+ 
+-    if (containE(aFace, anArc2) && !anArc2.IsSame(anArc1))
++    if (ChFi3d_ContainsSubShape(aFace, anArc2) && !anArc2.IsSame(anArc1))
+     {
+       isFound = true;
+     }
+@@ -3925,42 +4215,17 @@ void ChFi3d_Builder::PerformMoreSurfdata(const int Index)
+ 
+   aSurfData = aSeqSurfData.Value(anInd);
+ 
+-  if (isFirst)
+-  {
+-    ChFi3d_ComputeArete(aSurfData->VertexLastOnS1(),
+-                        aSurfData->InterferenceOnS1().PCurveOnSurf()->Value(
+-                          aSurfData->InterferenceOnS1().LastParameter()),
+-                        aSurfData->VertexLastOnS2(),
+-                        aSurfData->InterferenceOnS2().PCurveOnSurf()->Value(
+-                          aSurfData->InterferenceOnS2().LastParameter()),
+-                        DStr.Surface(aSurfData->Surf()).Surface(),
+-                        aCracc,
+-                        aPCurv1,
+-                        aParf,
+-                        aParl,
+-                        aTol3d,
+-                        tol2d,
+-                        aTolReached,
+-                        0);
+-  }
+-  else
+-  {
+-    ChFi3d_ComputeArete(aSurfData->VertexFirstOnS1(),
+-                        aSurfData->InterferenceOnS1().PCurveOnSurf()->Value(
+-                          aSurfData->InterferenceOnS1().FirstParameter()),
+-                        aSurfData->VertexFirstOnS2(),
+-                        aSurfData->InterferenceOnS2().PCurveOnSurf()->Value(
+-                          aSurfData->InterferenceOnS2().FirstParameter()),
+-                        DStr.Surface(aSurfData->Surf()).Surface(),
+-                        aCracc,
+-                        aPCurv1,
+-                        aParf,
+-                        aParl,
+-                        aTol3d,
+-                        tol2d,
+-                        aTolReached,
+-                        0);
+-  }
++  ChFi3d_ComputeArete(*aSurfData,
++                      DStr,
++                      !isFirst,
++                      1,
++                      aCracc,
++                      aPCurv1,
++                      aParf,
++                      aParl,
++                      aTol3d,
++                      tol2d,
++                      aTolReached);
+ 
+   // calculation of the index of the line on anInd.
+   // aPClineOnSurf is the pcurve on anInd.
+@@ -4654,7 +4919,7 @@ bool ChFi3d_Builder::MoreSurfdata(const int Index) const
+     for (ItE.Initialize(myVEMap(Vtx)); ItE.More() && !trouve; ItE.Next())
+     {
+       arc1 = TopoDS::Edge(ItE.Value());
+-      if (containE(Fv, arc1))
++      if (ChFi3d_ContainsSubShape(Fv, arc1))
+       {
+         trouve = true;
+       }
+@@ -4663,7 +4928,7 @@ bool ChFi3d_Builder::MoreSurfdata(const int Index) const
+     for (ItE.Initialize(myVEMap(Vtx)); ItE.More() && !trouve; ItE.Next())
+     {
+       arc2 = TopoDS::Edge(ItE.Value());
+-      if (containE(Fv, arc2) && !arc2.IsSame(arc1))
++      if (ChFi3d_ContainsSubShape(Fv, arc2) && !arc2.IsSame(arc1))
+       {
+         trouve = true;
+       }
+@@ -5048,17 +5313,9 @@ void ChFi3d_Builder::IntersectMoreCorner(const int Index)
+       pfil2 = Fi2.PCurveOnSurf()->Value(Fi2.Parameter(!isfirst));
+     }
+     ChFi3d_Recale(Bs, pfac1, pfac2, (IFadArc == 1));
+-    Pardeb(1) = pfil1.X();
+-    Pardeb(2) = pfil1.Y();
+-    Pardeb(3) = pfac1.X();
+-    Pardeb(4) = pfac1.Y();
+-    Parfin(1) = pfil2.X();
+-    Parfin(2) = pfil2.Y();
+-    Parfin(3) = pfac2.X();
+-    Parfin(4) = pfac2.Y();
+-    double uu1, uu2, vv1, vv2;
+-    ChFi3d_Boite(pfac1, pfac2, uu1, uu2, vv1, vv2);
+-    ChFi3d_BoundFac(Bs, uu1, uu2, vv1, vv2);
++    SetIntersectionParameters(pfil1, pfac1, Pardeb);
++    SetIntersectionParameters(pfil2, pfac2, Parfin);
++    BoundFaceBetween(Bs, pfac1, pfac2);
+ 
+     if (!ChFi3d_ComputeCurves(HGs, HBs, Pardeb, Parfin, Cc, Ps, Pc, tolapp3d, tol2d, tolreached))
+     {
+@@ -5350,19 +5607,10 @@ void ChFi3d_Builder::IntersectMoreCorner(const int Index)
+     pv2 = p2dbout;
+     ChFi3d_Recale(Bs, pv1, pv2, true);
+     NCollection_Array1<double> Pardeb(1, 4), Parfin(1, 4);
+-    Pardeb(1) = pop1.X();
+-    Pardeb(2) = pop1.Y();
+-    Pardeb(3) = pv1.X();
+-    Pardeb(4) = pv1.Y();
+-    Parfin(1) = pop2.X();
+-    Parfin(2) = pop2.Y();
+-    Parfin(3) = pv2.X();
+-    Parfin(4) = pv2.Y();
+-    double uu1, uu2, vv1, vv2;
+-    ChFi3d_Boite(pv1, pv2, uu1, uu2, vv1, vv2);
+-    ChFi3d_BoundFac(Bs, uu1, uu2, vv1, vv2);
+-    ChFi3d_Boite(pop1, pop2, uu1, uu2, vv1, vv2);
+-    ChFi3d_BoundFac(Bop, uu1, uu2, vv1, vv2);
++    SetIntersectionParameters(pop1, pv1, Pardeb);
++    SetIntersectionParameters(pop2, pv2, Parfin);
++    BoundFaceBetween(Bs, pv1, pv2);
++    BoundFaceBetween(Bop, pop1, pop2);
+ 
+     occ::handle<Geom_Curve>   zob3d;
+     occ::handle<Geom2d_Curve> zob2dop, zob2dv;
+diff --git a/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder_SpKP.cxx b/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder_SpKP.cxx
+index 68cb20e6acbf4a30dfb1aafa7150fa42ccedc577..b3d9c9767b607664c1d9b0eab34c584c1a28f277 100644
+--- a/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder_SpKP.cxx
++++ b/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder_SpKP.cxx
+@@ -895,80 +895,53 @@ bool ChFi3d_Builder::SplitKPart(const occ::handle<ChFiDS_SurfData>&
+ 
+   double pitol = Precision::PIntersection();
+ 
+-  NCollection_DataMap<int, occ::handle<Adaptor2d_Curve2d>> M1, M2;
+-  int                                                      iH1 = 0, iH2 = 0;
+-  int                                                      Nb1 = 1, Nb2 = 1;
+-
+-  // Cutting of tangency lines (hatching).
+-  Geom2dHatch_Intersector   Inter(pitol, pitol);
+-  Geom2dHatch_Hatcher       H1(Inter, tol2d, tolapp3d), H2(Inter, tol2d, tolapp3d);
+-  int                       ie;
+-  occ::handle<Geom2d_Curve> C1 = Data->InterferenceOnS1().PCurveOnFace();
+-  Geom2dAdaptor_Curve       ll1;
+-  if (!C1.IsNull())
+-  {
+-    ll1.Load(C1);
+-    for (I1->Init(); I1->More(); I1->Next())
+-    {
+-      occ::handle<BRepAdaptor_Curve2d> Bc = occ::down_cast<BRepAdaptor_Curve2d>(I1->Value());
+-      occ::handle<Geom2dAdaptor_Curve> Gc = occ::down_cast<Geom2dAdaptor_Curve>(I1->Value());
+-      if (Bc.IsNull())
+-      {
+-        ie = H1.AddElement(*Gc, TopAbs_FORWARD);
+-      }
+-      else
+-      {
+-        ie = H1.AddElement(*Bc, Bc->Edge().Orientation());
+-      }
+-      M1.Bind(ie, I1->Value());
+-    }
+-    iH1 = H1.Trim(ll1);
+-    if (!ChFi3d_ComputeHatchingDomains(H1, iH1))
+-    {
+-      return false;
+-    }
+-    Nb1 = H1.NbDomains(iH1);
+-    if (Nb1 == 0)
++  using BoundaryCurves = NCollection_DataMap<int, occ::handle<Adaptor2d_Curve2d>>;
++  BoundaryCurves          M1, M2;
++  int                     iH1 = 0, iH2 = 0, Nb1 = 1, Nb2 = 1;
++  Geom2dHatch_Intersector Inter(pitol, pitol);
++  Geom2dHatch_Hatcher     H1(Inter, tol2d, tolapp3d), H2(Inter, tol2d, tolapp3d);
++  Geom2dAdaptor_Curve     ll1, ll2;
++  const auto              C1        = Data->InterferenceOnS1().PCurveOnFace();
++  const auto              C2        = Data->InterferenceOnS2().PCurveOnFace();
++  auto                    hatchRail = [](const occ::handle<Geom2d_Curve>&        theRail,
++                                         const occ::handle<Adaptor3d_TopolTool>& theTool,
++                                         Geom2dAdaptor_Curve&                    theCurve,
++                                         Geom2dHatch_Hatcher&                    theHatcher,
++                                         BoundaryCurves&                         theElements,
++                                         int&                                    theHatching,
++                                         int&                                    theCount) {
++    if (theRail.IsNull())
+     {
+-#ifdef OCCT_DEBUG
+-      std::cout << "SplitKPart : tangency line out of the face" << std::endl;
+-#endif
+-      return false;
++      return true;
+     }
+-  }
+-
+-  occ::handle<Geom2d_Curve> C2 = Data->InterferenceOnS2().PCurveOnFace();
+-  Geom2dAdaptor_Curve       ll2;
+-  if (!C2.IsNull())
+-  {
+-    ll2.Load(C2);
+-    for (I2->Init(); I2->More(); I2->Next())
++    theCurve.Load(theRail);
++    for (theTool->Init(); theTool->More(); theTool->Next())
+     {
+-      occ::handle<BRepAdaptor_Curve2d> Bc = occ::down_cast<BRepAdaptor_Curve2d>(I2->Value());
+-      occ::handle<Geom2dAdaptor_Curve> Gc = occ::down_cast<Geom2dAdaptor_Curve>(I2->Value());
+-      if (Bc.IsNull())
+-      {
+-        ie = H2.AddElement(*Gc, TopAbs_FORWARD);
+-      }
+-      else
+-      {
+-        ie = H2.AddElement(*Bc, Bc->Edge().Orientation());
+-      }
+-      M2.Bind(ie, I2->Value());
++      const auto anElement = theTool->Value();
++      const auto aBoundary = occ::down_cast<BRepAdaptor_Curve2d>(anElement);
++      const int  anIndex =
++        aBoundary.IsNull()
++          ? theHatcher.AddElement(*occ::down_cast<Geom2dAdaptor_Curve>(anElement), TopAbs_FORWARD)
++          : theHatcher.AddElement(*aBoundary, aBoundary->Edge().Orientation());
++      theElements.Bind(anIndex, anElement);
+     }
+-    iH2 = H2.Trim(ll2);
+-    if (!ChFi3d_ComputeHatchingDomains(H2, iH2))
++    theHatching = theHatcher.Trim(theCurve);
++    if (!ChFi3d_ComputeHatchingDomains(theHatcher, theHatching))
+     {
+       return false;
+     }
+-    Nb2 = H2.NbDomains(iH2);
+-    if (Nb2 == 0)
+-    {
++    theCount = theHatcher.NbDomains(theHatching);
+ #ifdef OCCT_DEBUG
++    if (theCount == 0)
++    {
+       std::cout << "SplitKPart : tangency line out of the face" << std::endl;
+-#endif
+-      return false;
+     }
++#endif
++    return theCount != 0;
++  };
++  if (!hatchRail(C1, I1, ll1, H1, M1, iH1, Nb1) || !hatchRail(C2, I2, ll2, H2, M2, iH2, Nb2))
++  {
++    return false;
+   }
+ 
+   // Return start and end vertexes of the Spine
+@@ -1018,114 +991,67 @@ bool ChFi3d_Builder::SplitKPart(const occ::handle<ChFiDS_SurfData>&
+ #endif
+     return false;
+   }
+-  else if (C1.IsNull() || (Nb1 == 1 && !H1.Domain(iH1, 1).HasFirstPoint()))
+-  {
+-    // It is checked if the point 2d of the degenerated edge is in the face.
+-    if (C1.IsNull())
+-    {
+-      gp_Pnt2d     p2d1 = CD->Get2dPoints(false, 1);
+-      TopAbs_State situ = I1->Classify(p2d1, 1.e-8, false);
+-      if (situ == TopAbs_OUT)
+-      {
+-        return false;
+-      }
+-    }
+-
+-    // Parsing of domains by increasing parameters,
+-    if (!Tri(H2, iH2, Ind2, wref, 0., pitol, Nb2))
++  const int aLimitedSide = C1.IsNull() || (Nb1 == 1 && !H1.Domain(iH1, 1).HasFirstPoint())   ? 2
++                           : C2.IsNull() || (Nb2 == 1 && !H2.Domain(iH2, 1).HasFirstPoint()) ? 1
++                                                                                             : 0;
++  if (aLimitedSide != 0)
++  {
++    const bool  isFirstSide = aLimitedSide == 1;
++    const auto& aFreeRail   = isFirstSide ? C2 : C1;
++    const auto& aFreeTool   = isFirstSide ? I2 : I1;
++    if (aFreeRail.IsNull()
++        && aFreeTool->Classify(CD->Get2dPoints(false, 3 - aLimitedSide), 1.e-8, false)
++             == TopAbs_OUT)
+     {
+       return false;
+     }
+-    // Filling of SurfData
+-    for (int i = 1; i <= Nb2; i++)
+-    {
+-      const HatchGen_Domain& Dom2 = H2.Domain(iH2, Ind2(i));
+-      FillSD(DStr, CD, M2, Dom2, Dom2.FirstPoint().Parameter(), true, 2, pitol, bout1);
+-      FillSD(DStr, CD, M2, Dom2, Dom2.SecondPoint().Parameter(), false, 2, pitol, bout2);
+-      SetCoincidentDomainEdge(DStr, CD->InterferenceOnS2(), M2, Dom2, true);
+-      SetData.Append(CD);
+-      CD = CpSD(DStr, CD);
+-    }
+-    if (intf)
+-    {
+-      occ::handle<ChFiDS_SurfData>& sd  = SetData.ChangeValue(1);
+-      ChFiDS_CommonPoint&           CP2 = sd->ChangeVertexFirstOnS2();
+-      if (CP2.IsOnArc() && Spine->FirstStatus() == ChFiDS_OnSame)
+-      {
+-        intf = !SearchFace(Spine, CP2, F2, FBID);
+-      }
+-      else
+-      {
+-        intf = false;
+-      }
+-    }
+-    if (intl)
+-    {
+-      occ::handle<ChFiDS_SurfData>& sd  = SetData.ChangeValue(SetData.Length());
+-      ChFiDS_CommonPoint&           CP2 = sd->ChangeVertexLastOnS2();
+-      if (CP2.IsOnArc() && Spine->LastStatus() == ChFiDS_OnSame)
+-      {
+-        intl = !SearchFace(Spine, CP2, F2, FBID);
+-      }
+-      else
+-      {
+-        intl = false;
+-      }
+-    }
+-  }
+-  else if (C2.IsNull() || (Nb2 == 1 && !H2.Domain(iH2, 1).HasFirstPoint()))
+-  {
+-    // It is checked if the point 2d of the degenerated is in the face.
+-    if (C2.IsNull())
+-    {
+-      gp_Pnt2d     p2d2 = CD->Get2dPoints(false, 2);
+-      TopAbs_State situ = I2->Classify(p2d2, 1.e-8, false);
+-      if (situ == TopAbs_OUT)
+-      {
+-        return false;
+-      }
+-    }
+ 
+-    // Parsing of domains by increasing parameters,
+-    if (!Tri(H1, iH1, Ind1, wref, 0., pitol, Nb1))
++    auto&     aHatcher  = isFirstSide ? H1 : H2;
++    auto&     anOrder   = isFirstSide ? Ind1 : Ind2;
++    auto&     aMap      = isFirstSide ? M1 : M2;
++    auto&     aCount    = isFirstSide ? Nb1 : Nb2;
++    const int aHatching = isFirstSide ? iH1 : iH2;
++    if (!Tri(aHatcher, aHatching, anOrder, wref, 0., pitol, aCount))
+     {
+       return false;
+     }
+-    // Filling of SurfData
+-    for (int i = 1; i <= Nb1; i++)
++    for (int i = 1; i <= aCount; ++i)
+     {
+-      const HatchGen_Domain& Dom1 = H1.Domain(iH1, Ind1(i));
+-      FillSD(DStr, CD, M1, Dom1, Dom1.FirstPoint().Parameter(), true, 1, pitol, bout1);
+-      FillSD(DStr, CD, M1, Dom1, Dom1.SecondPoint().Parameter(), false, 1, pitol, bout2);
+-      SetCoincidentDomainEdge(DStr, CD->InterferenceOnS1(), M1, Dom1, true);
++      const auto& aDomain = aHatcher.Domain(aHatching, anOrder(i));
++      FillSD(DStr,
++             CD,
++             aMap,
++             aDomain,
++             aDomain.FirstPoint().Parameter(),
++             true,
++             aLimitedSide,
++             pitol,
++             bout1);
++      FillSD(DStr,
++             CD,
++             aMap,
++             aDomain,
++             aDomain.SecondPoint().Parameter(),
++             false,
++             aLimitedSide,
++             pitol,
++             bout2);
++      SetCoincidentDomainEdge(DStr, CD->Interference(aLimitedSide), aMap, aDomain, true);
+       SetData.Append(CD);
+       CD = CpSD(DStr, CD);
+     }
++    const auto& aFace = isFirstSide ? F1 : F2;
+     if (intf)
+     {
+-      occ::handle<ChFiDS_SurfData>& sd  = SetData.ChangeValue(1);
+-      ChFiDS_CommonPoint&           CP1 = sd->ChangeVertexFirstOnS1();
+-      if (CP1.IsOnArc() && Spine->FirstStatus() == ChFiDS_OnSame)
+-      {
+-        intf = !SearchFace(Spine, CP1, F1, FBID);
+-      }
+-      else
+-      {
+-        intf = false;
+-      }
++      const auto& aPoint = SetData.First()->Vertex(true, aLimitedSide);
++      intf               = aPoint.IsOnArc() && Spine->FirstStatus() == ChFiDS_OnSame
++                           && !SearchFace(Spine, aPoint, aFace, FBID);
+     }
+     if (intl)
+     {
+-      occ::handle<ChFiDS_SurfData>& sd  = SetData.ChangeValue(SetData.Length());
+-      ChFiDS_CommonPoint&           CP1 = sd->ChangeVertexLastOnS1();
+-      if (CP1.IsOnArc() && Spine->LastStatus() == ChFiDS_OnSame)
+-      {
+-        intl = !SearchFace(Spine, CP1, F1, FBID);
+-      }
+-      else
+-      {
+-        intl = false;
+-      }
++      const auto& aPoint = SetData.Last()->Vertex(false, aLimitedSide);
++      intl               = aPoint.IsOnArc() && Spine->LastStatus() == ChFiDS_OnSame
++                           && !SearchFace(Spine, aPoint, aFace, FBID);
+     }
+   }
+   else
+diff --git a/src/ModelingAlgorithms/TKFillet/ChFiDS/ChFiDS_StripeMap.hxx b/src/ModelingAlgorithms/TKFillet/ChFiDS/ChFiDS_StripeMap.hxx
+index 763e617844b424fc8d97c6a2c73338727338aa9d..0b89878df11a00c401d3e6c606d5d0e135b7e09d 100644
+--- a/src/ModelingAlgorithms/TKFillet/ChFiDS/ChFiDS_StripeMap.hxx
++++ b/src/ModelingAlgorithms/TKFillet/ChFiDS/ChFiDS_StripeMap.hxx
+@@ -50,6 +50,11 @@ public:
+     return FindFromKey(V);
+   }
+ 
++  const NCollection_List<occ::handle<ChFiDS_Stripe>>* Seek(const TopoDS_Vertex& theVertex) const
++  {
++    return mymap.Seek(theVertex);
++  }
++
+   Standard_EXPORT const NCollection_List<occ::handle<ChFiDS_Stripe>>& FindFromIndex(
+     const int I) const;
+ 

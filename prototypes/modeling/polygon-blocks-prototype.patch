@@ -1,0 +1,175 @@
+diff --git a/src/ModelingAlgorithms/TKBO/IntTools/IntTools_FClass2d.cxx b/src/ModelingAlgorithms/TKBO/IntTools/IntTools_FClass2d.cxx
+index 8ec8f6f6b..12f243540 100644
+--- a/src/ModelingAlgorithms/TKBO/IntTools/IntTools_FClass2d.cxx
++++ b/src/ModelingAlgorithms/TKBO/IntTools/IntTools_FClass2d.cxx
+@@ -32,7 +32,7 @@
+ #include <IntTools_FClass2d.hxx>
+ #include <Precision.hxx>
+ #include <NCollection_Array1.hxx>
+-#include <NCollection_Sequence.hxx>
++#include <NCollection_DynamicArray.hxx>
+ #include <gp_Vec2d.hxx>
+ #include <Standard_Integer.hxx>
+ #include <TopAbs_Orientation.hxx>
+@@ -91,7 +91,7 @@ void IntTools_FClass2d::Init(const TopoDS_Face& aFace, const double TolUV)
+   TopExp_Explorer                aExpF, aExp;
+   occ::handle<Geom2d_Curve>      aC2D;
+   gp_Pnt                         Ancienpnt3d;
+-  NCollection_Sequence<gp_Pnt2d> SeqPnt2d;
++  NCollection_DynamicArray<gp_Pnt2d> aWirePoints(32);
+   //
+   aPrCf    = Precision::Confusion();
+   aPrCf2   = aPrCf * aPrCf;
+@@ -123,7 +123,7 @@ void IntTools_FClass2d::Init(const TopoDS_Face& aFace, const double TolUV)
+     Ancienpnt3dinitialise = false;
+     Ancienpnt3d.SetCoord(0., 0., 0.);
+     //
+-    SeqPnt2d.Clear();
++    aWirePoints.Clear();
+     //
+     // NbEdges
+     NbEdges = 0;
+@@ -247,10 +247,10 @@ void IntTools_FClass2d::Init(const TopoDS_Face& aFace, const double TolUV)
+       //
+       //-- ------------------------------------------------------------
+       //-- Check distance uv between the start point of the edge
+-      //-- and the last point saved in SeqPnt2d
++      //-- and the last sampled point from the previous edge
+       //-- To to set the first point of the current
+       //-- afar from the last saved point
+-      Avant = SeqPnt2d.Length();
++      Avant = aWirePoints.Length();
+       for (iX = firstpoint; iX <= aNbs1; iX++)
+       {
+         bool     IsRealCurve3d;
+@@ -282,7 +282,7 @@ void IntTools_FClass2d::Init(const TopoDS_Face& aFace, const double TolUV)
+         if (!degenerated)
+         {
+           P3d = value3d(u);
+-          if (!SeqPnt2d.IsEmpty())
++          if (!aWirePoints.IsEmpty())
+           {
+             if (Ancienpnt3dinitialise)
+             {
+@@ -315,20 +315,22 @@ void IntTools_FClass2d::Init(const TopoDS_Face& aFace, const double TolUV)
+             Ancienpnt3d           = P3d;
+             Ancienpnt3dinitialise = true;
+           }
+-          SeqPnt2d.Append(P2d);
++          aWirePoints.Append(P2d);
+         }
+         //
+-        ii = SeqPnt2d.Length();
++        ii = aWirePoints.Length();
+         if (ii > (Avant + 4))
+         {
+           double   ul, dU, dV;
+           gp_Pnt2d Pp;
+           //
+-          gp_Lin2d Lin(SeqPnt2d(ii - 2), gp_Dir2d(gp_Vec2d(SeqPnt2d(ii - 2), SeqPnt2d(ii))));
+-          ul = ElCLib::Parameter(Lin, SeqPnt2d(ii - 1));
++          const gp_Pnt2d& aFirst = aWirePoints(ii - 3);
++          const gp_Pnt2d& aMiddle = aWirePoints(ii - 2);
++          const gp_Lin2d Lin(aFirst, gp_Dir2d(gp_Vec2d(aFirst, aWirePoints(ii - 1))));
++          ul = ElCLib::Parameter(Lin, aMiddle);
+           Pp = ElCLib::Value(ul, Lin);
+-          dU = std::abs(Pp.X() - SeqPnt2d(ii - 1).X());
+-          dV = std::abs(Pp.Y() - SeqPnt2d(ii - 1).Y());
++          dU = std::abs(Pp.X() - aMiddle.X());
++          dV = std::abs(Pp.Y() - aMiddle.Y());
+           if (dU > FlecheU)
+           {
+             FlecheU = dU;
+@@ -369,9 +371,10 @@ void IntTools_FClass2d::Init(const TopoDS_Face& aFace, const double TolUV)
+     //
+     else if (WireIsNotEmpty)
+     {
+-      if (SeqPnt2d.Length() > 3)
++      if (aWirePoints.Length() > 3)
+       {
+ #ifdef DEBUG_PCLASS_POLYGON
++        const int nbpnts = aWirePoints.Length();
+         NCollection_Array1<gp_Pnt2d> PClass(1, nbpnts);
+         NCollection_Array1<double>   aKnots(1, nbpnts);
+         NCollection_Array1<int>      aMults(1, nbpnts);
+@@ -379,7 +382,7 @@ void IntTools_FClass2d::Init(const TopoDS_Face& aFace, const double TolUV)
+         {
+           aKnots(i)  = i;
+           aMults(i)  = 1;
+-          PClass(ii) = SeqPnt2d.Value(ii);
++          PClass(i)  = aWirePoints(i - 1);
+         }
+         aMults(1) = aMults(nbpnts)            = 2;
+         occ::handle<Geom2d_BSplineCurve> aPol = new Geom2d_BSplineCurve(PClass, aKnots, aMults, 1);
+@@ -388,7 +391,7 @@ void IntTools_FClass2d::Init(const TopoDS_Face& aFace, const double TolUV)
+ 
+         double aS   = 0.;
+         double aPer = 0.;
+-        Poly::PolygonProperties(SeqPnt2d, aS, aPer);
++        Poly::PolygonProperties(aWirePoints, aS, aPer);
+ 
+         double anExpThick = std::max(2. * std::abs(aS) / aPer, 1e-7);
+         double aDefl      = std::max(FlecheU, FlecheV);
+@@ -401,7 +404,7 @@ void IntTools_FClass2d::Init(const TopoDS_Face& aFace, const double TolUV)
+           // Discretize the wire more tightly to eliminate the error.
+           firstpoint = 1;
+           isChanged  = true;
+-          SeqPnt2d.Clear();
++          aWirePoints.Clear();
+           FlecheU = 0.0;
+           FlecheV = 0.0;
+           for (aWExp.Init(TopoDS::Wire(aExpF.Current()), Face); aWExp.More(); aWExp.Next())
+@@ -436,16 +439,18 @@ void IntTools_FClass2d::Init(const TopoDS_Face& aFace, const double TolUV)
+               for (; i != iEnd; i += iStep)
+               {
+                 gp_Pnt2d aP2d = C.Value(aDiscr.Parameter(i));
+-                SeqPnt2d.Append(aP2d);
++                aWirePoints.Append(aP2d);
+               }
+               if (nbp > 2)
+               {
+-                int      ii = SeqPnt2d.Length();
+-                gp_Lin2d Lin(SeqPnt2d(ii - 2), gp_Dir2d(gp_Vec2d(SeqPnt2d(ii - 2), SeqPnt2d(ii))));
+-                double   ul = ElCLib::Parameter(Lin, SeqPnt2d(ii - 1));
++                const int       ii = aWirePoints.Length();
++                const gp_Pnt2d& aFirst = aWirePoints(ii - 3);
++                const gp_Pnt2d& aMiddle = aWirePoints(ii - 2);
++                const gp_Lin2d  Lin(aFirst, gp_Dir2d(gp_Vec2d(aFirst, aWirePoints(ii - 1))));
++                double   ul = ElCLib::Parameter(Lin, aMiddle);
+                 gp_Pnt2d Pp = ElCLib::Value(ul, Lin);
+-                double   dU = std::abs(Pp.X() - SeqPnt2d(ii - 1).X());
+-                double   dV = std::abs(Pp.Y() - SeqPnt2d(ii - 1).Y());
++                double   dU = std::abs(Pp.X() - aMiddle.X());
++                double   dV = std::abs(Pp.Y() - aMiddle.Y());
+                 if (dU > FlecheU)
+                 {
+                   FlecheU = dU;
+@@ -465,7 +470,7 @@ void IntTools_FClass2d::Init(const TopoDS_Face& aFace, const double TolUV)
+ 
+         if (isChanged)
+         {
+-          Poly::PolygonProperties(SeqPnt2d, aS, aPer);
++          Poly::PolygonProperties(aWirePoints, aS, aPer);
+         }
+         //
+         if (FlecheU < Toluv)
+@@ -478,7 +483,7 @@ void IntTools_FClass2d::Init(const TopoDS_Face& aFace, const double TolUV)
+           FlecheV = Toluv;
+         }
+ 
+-        TabClass.Append(CSLib_Class2d(SeqPnt2d, FlecheU, FlecheV, Umin, Vmin, Umax, Vmax));
++        TabClass.Append(CSLib_Class2d(aWirePoints, FlecheU, FlecheV, Umin, Vmin, Umax, Vmax));
+         //
+         if (std::abs(aS) < Precision::SquareConfusion())
+         {
+@@ -504,8 +509,8 @@ void IntTools_FClass2d::Init(const TopoDS_Face& aFace, const double TolUV)
+         BadWire = 1;
+         TabOrien.Append(-1);
+         NCollection_Array1<gp_Pnt2d> PPClass(1, 2);
+-        SeqPnt2d.Clear();
+-        TabClass.Append(CSLib_Class2d(SeqPnt2d, FlecheU, FlecheV, Umin, Vmin, Umax, Vmax));
++        aWirePoints.Clear();
++        TabClass.Append(CSLib_Class2d(aWirePoints, FlecheU, FlecheV, Umin, Vmin, Umax, Vmax));
+       }
+     } // else if(WireIsNotEmpty)
+   } // for(; aExpF.More();  aExpF.Next()) {

@@ -1,0 +1,432 @@
+diff --git a/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder_C1.cxx b/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder_C1.cxx
+--- a/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder_C1.cxx
++++ b/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder_C1.cxx
+@@ -26,6 +26,19 @@
+ //  Modified by skv - Mon Jun  7 18:38:57 2004 OCC5898
+ //  Modified by skv - Thu Aug 21 11:55:58 2008 OCC20222
+ 
++#include <BOPAlgo_ArgumentAnalyzer.hxx>
++#include <BOPAlgo_MakerVolume.hxx>
++#include <BRepAlgoAPI_Common.hxx>
++#include <BRepAlgoAPI_Cut.hxx>
++#include <BRepAlgoAPI_Fuse.hxx>
++#include <BRepAlgoAPI_Section.hxx>
++#include <BRepBuilderAPI_MakeFace.hxx>
++#include <BRepCheck_Analyzer.hxx>
++#include <BRepClass_FaceClassifier.hxx>
++#include <ChFiDS_ChamfSpine.hxx>
++#include <GeomAPI_ProjectPointOnSurf.hxx>
++#include <ShapeAnalysis_FreeBounds.hxx>
++#include <TopOpeBRepBuild_Builder.hxx>
+ #include <IntCurvesFace_Intersector.hxx>
+ #include <GeomAPI_ProjectPointOnCurve.hxx>
+ #include <Adaptor2d_Curve2d.hxx>
+@@ -94,6 +107,7 @@
+ #include <TopoDS.hxx>
+ #include <TopoDS_Edge.hxx>
+ #include <TopoDS_Face.hxx>
++#include <TopoDS_Iterator.hxx>
+ #include <TopoDS_Shape.hxx>
+ #include <TopoDS_Vertex.hxx>
+ #include <TopOpeBRepBuild_HBuilder.hxx>
+@@ -3700,6 +3714,358 @@
+ }
+ 
+ //=================================================================================================
++
++static bool ChFi3d_NeedsWallExtension(const TopoDS_Face& theWall,
++                                     const TopoDS_Edge& theTrim,
++                                     const occ::handle<Geom_Surface>& theSurface,
++                                     const double theTolerance)
++{
++  double f, l;
++  const auto aCurve = BRep_Tool::Curve(theTrim, f, l);
++  if (aCurve.IsNull())
++  {
++    return false;
++  }
++  const gp_Pnt aStart = aCurve->Value(f), anEnd = aCurve->Value(l);
++  if (BRepClass_FaceClassifier(theWall, aStart, theTolerance).State() != TopAbs_ON
++      || BRepClass_FaceClassifier(theWall, anEnd, theTolerance).State() != TopAbs_ON
++      || BRepClass_FaceClassifier(theWall, aCurve->Value(0.5 * (f + l)), theTolerance).State()
++           != TopAbs_OUT)
++  {
++    return false;
++  }
++
++  BRepAlgoAPI_Section aSection(theWall, theSurface, false);
++  aSection.Build();
++  if (!aSection.IsDone())
++  {
++    return false;
++  }
++  occ::handle<NCollection_HSequence<TopoDS_Shape>> anEdges =
++    new NCollection_HSequence<TopoDS_Shape>();
++  for (TopExp_Explorer anIt(aSection.Shape(), TopAbs_EDGE); anIt.More(); anIt.Next())
++  {
++    anEdges->Append(anIt.Current());
++  }
++  if (anEdges->IsEmpty())
++  {
++    return false;
++  }
++  const auto aWires = ShapeAnalysis_FreeBounds::ConnectEdgesToWires(anEdges, theTolerance, false);
++  if (aWires.IsNull())
++  {
++    return false;
++  }
++  for (const auto& aWire : *aWires)
++  {
++    bool hasStart = false, hasEnd = false;
++    for (TopExp_Explorer anIt(aWire, TopAbs_EDGE); anIt.More(); anIt.Next())
++    {
++      const auto aSectionCurve = BRep_Tool::Curve(TopoDS::Edge(anIt.Current()), f, l);
++      if (aSectionCurve.IsNull())
++      {
++        continue;
++      }
++      auto contains = [&](const gp_Pnt& thePoint) {
++        if (aSectionCurve->Value(f).IsEqual(thePoint, theTolerance)
++            || aSectionCurve->Value(l).IsEqual(thePoint, theTolerance))
++        {
++          return true;
++        }
++        GeomAPI_ProjectPointOnCurve aProjection(thePoint, aSectionCurve, f, l);
++        return aProjection.NbPoints() > 0 && aProjection.LowerDistance() <= theTolerance;
++      };
++      hasStart |= contains(aStart);
++      hasEnd |= contains(anEnd);
++    }
++    if (hasStart && hasEnd)
++    {
++      return false;
++    }
++  }
++  return true;
++}
++
++bool ChFi3d_Builder::RebuildDisconnectedChamfer()
++{
++  TopoDS_Shape aBody = myShape;
++  while (aBody.ShapeType() == TopAbs_COMPOUND)
++  {
++    TopoDS_Iterator aChild(aBody);
++    if (!aChild.More())
++    {
++      return false;
++    }
++    aBody = aChild.Value();
++    aChild.Next();
++    if (aChild.More())
++    {
++      return false;
++    }
++  }
++  if (myListStripe.Extent() != 1 || aBody.ShapeType() != TopAbs_SOLID)
++  {
++    return false;
++  }
++  const auto& aStripe = myListStripe.First();
++  const auto aSpine = occ::down_cast<ChFiDS_ChamfSpine>(aStripe->Spine());
++  const auto& aPatches = aStripe->SetOfSurfData()->Sequence();
++  if (aSpine.IsNull() || aSpine->NbEdges() != 1 || aSpine->IsPeriodic() || aPatches.Length() != 1)
++  {
++    return false;
++  }
++  if (aSpine->IsChamfer() == ChFiDS_TwoDist)
++  {
++    double aFirstDistance, aSecondDistance;
++    aSpine->Dists(aFirstDistance, aSecondDistance);
++    if (aFirstDistance != aSecondDistance)
++    {
++      return false;
++    }
++  }
++  else if (aSpine->IsChamfer() != ChFiDS_Sym)
++  {
++    return false;
++  }
++
++  const int aSurfaceId = aPatches.First()->Surf();
++  const auto& aBlendFaces = myCoup->NewFaces(aSurfaceId);
++  if (aBlendFaces.Extent() != 1)
++  {
++    return false;
++  }
++  const auto& aBlendFace = TopoDS::Face(aBlendFaces.First());
++  const auto aSurface = BRep_Tool::Surface(aBlendFace);
++  if (!aSurface->IsUPeriodic() || BRepCheck_Analyzer(myShapeResult).IsValid())
++  {
++    return false;
++  }
++
++  const TopoDS_Edge& anEdge = aSpine->Edges(1);
++  BRepAdaptor_Curve aGuide(anEdge);
++  const gp_Pnt aGuideMid = aGuide.Value(0.5 * (aGuide.FirstParameter() + aGuide.LastParameter()));
++  GeomAPI_ProjectPointOnSurf aProjection(aGuideMid, aSurface);
++  if (aProjection.NbPoints() == 0)
++  {
++    return false;
++  }
++  double aU, aV;
++  aProjection.LowerDistanceParameters(aU, aV);
++  // Place the seam on the opposite side of the selected arc.
++  const double aPeriod = aSurface->UPeriod();
++  const double aSeam = aU - 0.5 * aPeriod;
++  double u0, u1, v0, v1;
++  BRepTools::UVBounds(aBlendFace, u0, u1, v0, v1);
++  const double aVResolution = GeomAdaptor_Surface(aSurface).VResolution(tolapp3d);
++  const BRepBuilderAPI_MakeFace aBevelMaker(aSurface,
++                                          aSeam,
++                                          aSeam + aPeriod,
++                                          v0 - aVResolution,
++                                          v1 + aVResolution,
++                                          Precision::Confusion());
++  if (!aBevelMaker.IsDone())
++  {
++    return false;
++  }
++  const TopoDS_Face& aBevel = aBevelMaker.Face();
++  auto& aHistory = myCoup->ChangeBuilder();
++
++  NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> aBlendEdges;
++  TopExp::MapShapes(aBlendFace, TopAbs_EDGE, aBlendEdges);
++  BOPAlgo_MakerVolume aVolumeBuilder;
++  aVolumeBuilder.SetNonDestructive(true);
++  aVolumeBuilder.SetAvoidInternalShapes(true);
++  aVolumeBuilder.AddArgument(myShape);
++  aVolumeBuilder.AddArgument(aBevel);
++  bool hasExtension = false;
++  for (TopExp_Explorer aFaceIt(myShape, TopAbs_FACE); aFaceIt.More(); aFaceIt.Next())
++  {
++    const TopoDS_Face& aWall = TopoDS::Face(aFaceIt.Current());
++    bool needsExtension = false;
++    for (const TopAbs_State aState : {TopAbs_IN, TopAbs_OUT, TopAbs_ON})
++    {
++      if (!aHistory.IsSplit(aWall, aState))
++      {
++        continue;
++      }
++      for (const TopoDS_Shape& aSplit : aHistory.Splits(aWall, aState))
++      {
++        for (TopExp_Explorer anEdgeIt(aSplit, TopAbs_EDGE); anEdgeIt.More(); anEdgeIt.Next())
++        {
++          const auto& aTrim = TopoDS::Edge(anEdgeIt.Current());
++          if (aBlendEdges.Contains(aTrim)
++              && ChFi3d_NeedsWallExtension(aWall, aTrim, aSurface, tolapp3d))
++          {
++            needsExtension = true;
++            break;
++          }
++        }
++        if (needsExtension)
++        {
++          break;
++        }
++      }
++      if (needsExtension)
++      {
++        break;
++      }
++    }
++    if (!needsExtension)
++    {
++      continue;
++    }
++
++    BRepTools::UVBounds(aWall, u0, u1, v0, v1);
++    const BRepBuilderAPI_MakeFace anExtension(BRep_Tool::Surface(aWall),
++                                             u0, u1, v0, v1, Precision::Confusion());
++    if (!anExtension.IsDone())
++    {
++      return false;
++    }
++    BRepAlgoAPI_Cut aCut;
++    aCut.SetArguments({anExtension.Face()});
++    aCut.SetTools({aWall});
++    aCut.SetNonDestructive(true);
++    aCut.Build();
++    if (!aCut.IsDone())
++    {
++      return false;
++    }
++    aVolumeBuilder.AddArgument(aCut.Shape());
++    hasExtension = true;
++  }
++  if (!hasExtension)
++  {
++    return false;
++  }
++  aVolumeBuilder.Perform();
++  if (aVolumeBuilder.HasErrors())
++  {
++    return false;
++  }
++
++  // Select the one exterior cell that belongs to the selected edge and bevel.
++  TopoDS_Shape anAddedSolid;
++  NCollection_List<TopoDS_Shape> aBevelParts;
++  for (TopExp_Explorer aSolidIt(aVolumeBuilder.Shape(), TopAbs_SOLID); aSolidIt.More(); aSolidIt.Next())
++  {
++    const TopoDS_Shape& aSolid = aSolidIt.Current();
++    NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> aMembers;
++    TopExp::MapShapes(aSolid, aMembers);
++    bool hasGuide = aMembers.Contains(anEdge);
++    for (const auto& anImage : aVolumeBuilder.Modified(anEdge))
++    {
++      hasGuide |= aMembers.Contains(anImage);
++    }
++    if (!hasGuide || !BRepCheck_Analyzer(aSolid).IsValid())
++    {
++      continue;
++    }
++    NCollection_List<TopoDS_Shape> aCellBevel;
++    for (const auto& anImage : aVolumeBuilder.Modified(aBevel))
++    {
++      if (aMembers.Contains(anImage))
++      {
++        aCellBevel.Append(anImage);
++      }
++    }
++    if (aCellBevel.IsEmpty())
++    {
++      continue;
++    }
++    BRepAlgoAPI_Common anOverlap;
++    anOverlap.SetArguments({aSolid});
++    anOverlap.SetTools({myShape});
++    anOverlap.SetNonDestructive(true);
++    anOverlap.Build();
++    if (!anOverlap.IsDone())
++    {
++      return false;
++    }
++    if (TopExp_Explorer(anOverlap.Shape(), TopAbs_SOLID).More())
++    {
++      continue;
++    }
++    if (!anAddedSolid.IsNull())
++    {
++      return false;
++    }
++    anAddedSolid = aSolid;
++    aBevelParts = aCellBevel;
++  }
++  if (anAddedSolid.IsNull())
++  {
++    return false;
++  }
++
++  BRepAlgoAPI_Fuse aFuse;
++  aFuse.SetArguments({myShape});
++  aFuse.SetTools({anAddedSolid});
++  aFuse.SetNonDestructive(true);
++  aFuse.Build();
++  if (!aFuse.IsDone() || !BRepCheck_Analyzer(aFuse.Shape()).IsValid())
++  {
++    return false;
++  }
++  NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> aResultMembers;
++  TopExp::MapShapes(aFuse.Shape(), aResultMembers);
++  NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> aResultSolids;
++  TopExp::MapShapes(aFuse.Shape(), TopAbs_SOLID, aResultSolids);
++  if (aResultSolids.Extent() != 1)
++  {
++    return false;
++  }
++  BOPAlgo_ArgumentAnalyzer aCheck;
++  aCheck.SetShape1(aFuse.Shape());
++  aCheck.SelfInterMode() = true;
++  aCheck.CurveOnSurfaceMode() = true;
++  aCheck.Perform();
++  if (aCheck.HasErrors() || aCheck.HasFaulty())
++  {
++    return false;
++  }
++
++  NCollection_List<TopoDS_Shape> aGenerated;
++  for (const auto& aPart : aBevelParts)
++  {
++    if (aResultMembers.Contains(aPart))
++    {
++      aGenerated.Append(aPart);
++    }
++    for (const auto& anImage : aFuse.Modified(aPart))
++    {
++      if (aResultMembers.Contains(anImage))
++      {
++        aGenerated.Append(anImage);
++      }
++    }
++  }
++  if (aGenerated.IsEmpty())
++  {
++    return false;
++  }
++  // Replace the legacy split history only after the new solid has been validated.
++  for (const TopAbs_State aState : {TopAbs_IN, TopAbs_OUT, TopAbs_ON})
++  {
++    aHistory.ChangeMSplit(aState).Clear();
++  }
++  NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> anInputMembers;
++  TopExp::MapShapes(myShape, anInputMembers);
++  for (const auto& anOriginal : anInputMembers)
++  {
++    for (const auto& anImage : aFuse.Modified(anOriginal))
++    {
++      if (aResultMembers.Contains(anImage))
++      {
++        aHistory.ChangeSplit(anOriginal, TopAbs_IN).Append(anImage);
++        aHistory.ChangeMSplit(TopAbs_IN).ChangeFind(anOriginal).Split();
++      }
++    }
++  }
++  aHistory.SetNewFaces(aSurfaceId, aGenerated);
++  myShapeResult = aFuse.Shape();
++  return true;
++}
+ 
+ bool ChFi3d_Builder::PerformWallTrim(const int theIndex)
+ {
+diff --git a/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder.cxx b/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder.cxx
+--- a/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder.cxx
++++ b/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder.cxx
+@@ -533,6 +533,10 @@
+       }
+     }
+   }
++  if (done && RebuildDisconnectedChamfer())
++  {
++    return;
++  }
+   if (done && !anObstacleStripe.IsNull() && !BRepCheck_Analyzer(myShapeResult).IsValid())
+   {
+     anObstacleStripe->Spine()->SetErrorStatus(ChFiDS_Error);
+diff --git a/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder.hxx b/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder.hxx
+--- a/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder.hxx
++++ b/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder.hxx
+@@ -840,6 +840,8 @@
+ 
+   bool PerformWallTrim(const int theIndex);
+ 
++  bool RebuildDisconnectedChamfer();
++
+   occ::handle<ChFiDS_SurfData> ComputeKPart(const ChFiDS_Stripe&                    theStripe,
+                                             int                                     theEdge,
+                                             const occ::handle<BRepAdaptor_Surface>& theSupport1,
+diff --git a/src/ModelingAlgorithms/TKBool/TopOpeBRepBuild/TopOpeBRepBuild_Builder.hxx b/src/ModelingAlgorithms/TKBool/TopOpeBRepBuild/TopOpeBRepBuild_Builder.hxx
+--- a/src/ModelingAlgorithms/TKBool/TopOpeBRepBuild/TopOpeBRepBuild_Builder.hxx
++++ b/src/ModelingAlgorithms/TKBool/TopOpeBRepBuild/TopOpeBRepBuild_Builder.hxx
+@@ -158,6 +158,12 @@
+ 
+   //! Returns the faces created on surface <I>.
+   Standard_EXPORT const NCollection_List<TopoDS_Shape>& NewFaces(const int I) const;
++
++  //! Replaces the result faces for surface index theIndex.
++  void SetNewFaces(const int theIndex, const NCollection_List<TopoDS_Shape>& theFaces)
++  {
++    ChangeNewFaces(theIndex) = theFaces;
++  }
+ 
+   //! Returns True if the shape <S> has been split.
+   Standard_EXPORT bool IsSplit(const TopoDS_Shape& S, const TopAbs_State TB) const;

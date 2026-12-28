@@ -1,0 +1,588 @@
+diff --git a/src/ModelingAlgorithms/TKBO/BRepAlgoAPI/BRepAlgoAPI_BuilderAlgo.cxx b/src/ModelingAlgorithms/TKBO/BRepAlgoAPI/BRepAlgoAPI_BuilderAlgo.cxx
+index d6abdc53b73d9648f753dc538fdeeca91c7cb290..e19c2328ccefb7fd8af489ee60c0b97f569723af 100644
+--- a/src/ModelingAlgorithms/TKBO/BRepAlgoAPI/BRepAlgoAPI_BuilderAlgo.cxx
++++ b/src/ModelingAlgorithms/TKBO/BRepAlgoAPI/BRepAlgoAPI_BuilderAlgo.cxx
+@@ -13,6 +13,7 @@
+ // commercial license or contractual agreement.
+ 
+ #include <BRepAlgoAPI_BuilderAlgo.hxx>
++#include <BRepAlgoAPI_PrismaticCut.pxx>
+ 
+ #include <BOPAlgo_Builder.hxx>
+ #include <BOPAlgo_PaveFiller.hxx>
+@@ -263,6 +264,45 @@ const NCollection_List<TopoDS_Shape>& BRepAlgoAPI_BuilderAlgo::SectionEdges()
+ 
+   // Fence map to avoid duplicated section edges in the result list
+   NCollection_Map<TopoDS_Shape, TopTools_ShapeMapHasher> aMFence;
++  const auto appendSection = [&](const TopoDS_Shape& theEdge) {
++    if (!aMFence.Add(theEdge))
++    {
++      return;
++    }
++    if (mySimplifierHistory)
++    {
++      if (mySimplifierHistory->IsRemoved(theEdge))
++      {
++        return;
++      }
++      const auto& anImages = mySimplifierHistory->Modified(theEdge);
++      if (!anImages.IsEmpty())
++      {
++        for (const TopoDS_Shape& anImage : anImages)
++        {
++          if (aMFence.Add(anImage))
++          {
++            myGenerated.Append(anImage);
++          }
++        }
++        return;
++      }
++    }
++    myGenerated.Append(theEdge);
++  };
++
++  if (myDSFiller == nullptr)
++  {
++    if (const auto* aSections = BRepAlgoAPI_PrismaticCut::Sections(*myBuilder))
++    {
++      for (const TopoDS_Shape& anEdge : *aSections)
++      {
++        appendSection(anEdge);
++      }
++    }
++    return myGenerated;
++  }
++
+   // Intersection results
+   const BOPDS_PDS& pDS = myDSFiller->PDS();
+   // Iterate on all Face/Face interferences and take section edges
+@@ -284,39 +324,7 @@ const NCollection_List<TopoDS_Shape>& BRepAlgoAPI_BuilderAlgo::SectionEdges()
+       {
+         const occ::handle<BOPDS_PaveBlock>& aPB = aItPB.Value();
+         const TopoDS_Shape&                 aSE = pDS->Shape(aPB->Edge());
+-        if (!aMFence.Add(aSE))
+-        {
+-          continue;
+-        }
+-        // Take into account simplification of the result shape
+-        if (mySimplifierHistory)
+-        {
+-          if (mySimplifierHistory->IsRemoved(aSE))
+-          {
+-            continue;
+-          }
+-
+-          const NCollection_List<TopoDS_Shape>& aLSEIm = mySimplifierHistory->Modified(aSE);
+-          if (!aLSEIm.IsEmpty())
+-          {
+-            NCollection_List<TopoDS_Shape>::Iterator aItLEIm(aLSEIm);
+-            for (; aItLEIm.More(); aItLEIm.Next())
+-            {
+-              if (aMFence.Add(aItLEIm.Value()))
+-              {
+-                myGenerated.Append(aItLEIm.Value());
+-              }
+-            }
+-          }
+-          else
+-          {
+-            myGenerated.Append(aSE);
+-          }
+-        }
+-        else
+-        {
+-          myGenerated.Append(aSE);
+-        }
++        appendSection(aSE);
+       }
+     }
+   }
+diff --git a/src/ModelingAlgorithms/TKBO/BRepAlgoAPI/BRepAlgoAPI_Cut.cxx b/src/ModelingAlgorithms/TKBO/BRepAlgoAPI/BRepAlgoAPI_Cut.cxx
+index 63914e28714f0df94d160f6872411635bf55af95..45157279713d96e94c21bd1bc32d05b2b1c7a764 100644
+--- a/src/ModelingAlgorithms/TKBO/BRepAlgoAPI/BRepAlgoAPI_Cut.cxx
++++ b/src/ModelingAlgorithms/TKBO/BRepAlgoAPI/BRepAlgoAPI_Cut.cxx
+@@ -16,6 +16,10 @@
+ 
+ #include <BOPAlgo_PaveFiller.hxx>
+ #include <BRepAlgoAPI_Cut.hxx>
++#include <BRepAlgoAPI_PrismaticCut.pxx>
++#include <Message_ProgressScope.hxx>
++#include <OSD_Environment.hxx>
++#include <Precision.hxx>
+ #include <TopoDS_Shape.hxx>
+ 
+ //=================================================================================================
+@@ -40,6 +44,38 @@ BRepAlgoAPI_Cut::~BRepAlgoAPI_Cut() = default;
+ 
+ //=================================================================================================
+ 
++void BRepAlgoAPI_Cut::BuildPrismatic(const Message_ProgressRange& theRange)
++{
++  if (myOperation != BOPAlgo_CUT || !myIsIntersectionNeeded || myGlue != BOPAlgo_GlueOff
++      || myFuzzyValue != Precision::Confusion() || myUseOBB
++      || !OSD_Environment("CSF_DEBUG_BOP").Value().IsEmpty())
++  {
++    Build(theRange);
++    return;
++  }
++
++  Message_ProgressScope        aProgress(theRange, "Performing prismatic CUT operation", 1);
++  std::unique_ptr<BOPAlgo_BOP> aBuilder;
++  if (!BRepAlgoAPI_PrismaticCut::Try(myArguments,
++                                     myTools,
++                                     myAllocator,
++                                     myFillHistory,
++                                     aProgress,
++                                     aBuilder))
++  {
++    Build(aProgress.Next());
++    return;
++  }
++
++  Clear();
++  myShape   = aBuilder->Shape();
++  myHistory = aBuilder->History();
++  myBuilder = aBuilder.release();
++  Done();
++}
++
++//=================================================================================================
++
+ BRepAlgoAPI_Cut::BRepAlgoAPI_Cut(const TopoDS_Shape&          S1,
+                                  const TopoDS_Shape&          S2,
+                                  const Message_ProgressRange& theRange)
+diff --git a/src/ModelingAlgorithms/TKBO/BRepAlgoAPI/BRepAlgoAPI_Cut.hxx b/src/ModelingAlgorithms/TKBO/BRepAlgoAPI/BRepAlgoAPI_Cut.hxx
+index 9027931c36715c987adf72dc0a367424ca17e474..586f59f11dbd9dfc9027bfb58c76e83a8ee92efb 100644
+--- a/src/ModelingAlgorithms/TKBO/BRepAlgoAPI/BRepAlgoAPI_Cut.hxx
++++ b/src/ModelingAlgorithms/TKBO/BRepAlgoAPI/BRepAlgoAPI_Cut.hxx
+@@ -59,6 +59,13 @@ public:
+                                   const BOPAlgo_PaveFiller&    aDSF,
+                                   const bool                   bFWD     = true,
+                                   const Message_ProgressRange& theRange = Message_ProgressRange());
++
++  //! Experimentally accelerate a cut of a canonical box by separate, strictly
++  //! interior, axis-aligned cylindrical through-holes. Other cuts use Build().
++  //! Shape, history, and SectionEdges() are available after a successful fast
++  //! cut. DSFiller() is null in that case because no general intersections ran.
++  Standard_EXPORT void BuildPrismatic(
++    const Message_ProgressRange& theRange = Message_ProgressRange());
+ };
+ 
+ #endif // _BRepAlgoAPI_Cut_HeaderFile
+diff --git a/src/ModelingAlgorithms/TKBO/BRepAlgoAPI/BRepAlgoAPI_PrismaticCut.cxx b/src/ModelingAlgorithms/TKBO/BRepAlgoAPI/BRepAlgoAPI_PrismaticCut.cxx
+new file mode 100644
+index 0000000000000000000000000000000000000000..f0ec2fe54ede2a8ae15908bff2188b4f56d4f2ca
+--- /dev/null
++++ b/src/ModelingAlgorithms/TKBO/BRepAlgoAPI/BRepAlgoAPI_PrismaticCut.cxx
+@@ -0,0 +1,358 @@
++// This file is part of Open CASCADE Technology software library.
++//
++// This library is free software; you can redistribute it and/or modify it under
++// the terms of the GNU Lesser General Public License version 2.1 as published
++// by the Free Software Foundation, with special exception defined in the file
++// OCCT_LGPL_EXCEPTION.txt. Consult the file LICENSE_LGPL_21.txt included in OCCT
++// distribution for complete text of the license and disclaimer of any warranty.
++//
++// Alternatively, this file may be used under the terms of Open CASCADE
++// commercial license or contractual agreement.
++
++#include <BRepAlgoAPI_PrismaticCut.pxx>
++
++#include <BinTools.hxx>
++#include <Bnd_Box.hxx>
++#include <BRepAdaptor_Curve.hxx>
++#include <BRepAdaptor_Surface.hxx>
++#include <BRepBuilderAPI_MakeFace.hxx>
++#include <BRepCheck_Analyzer.hxx>
++#include <BRepPrimAPI_MakeBox.hxx>
++#include <BRepPrimAPI_MakeCylinder.hxx>
++#include <BRep_Builder.hxx>
++#include <BRep_Tool.hxx>
++#include <BRepTools.hxx>
++#include <Message_ProgressScope.hxx>
++#include <Precision.hxx>
++#include <Standard_Failure.hxx>
++#include <TopExp.hxx>
++#include <TopExp_Explorer.hxx>
++#include <TopoDS.hxx>
++#include <TopTools_ShapeMapHasher.hxx>
++#include <gp.hxx>
++
++#include <array>
++#include <cmath>
++#include <sstream>
++#include <vector>
++
++namespace
++{
++using ShapeMap = NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher>;
++
++struct Cylinder
++{
++  gp_Cylinder Geometry;
++  TopoDS_Face Wall;
++  TopoDS_Edge Seam;
++};
++
++// This initial path accepts only the exact topology, placement, orientation,
++// tolerances, and parameterization produced by the primitive constructors.
++// Equal bounding boxes or the same analytical surface types alone cannot prove this.
++bool IsCanonical(const TopoDS_Shape& theActual, const TopoDS_Shape& theExpected)
++{
++  std::ostringstream anActual;
++  std::ostringstream anExpected;
++  BinTools::Write(theActual, anActual, false, false, BinTools_FormatVersion_CURRENT);
++  BinTools::Write(theExpected, anExpected, false, false, BinTools_FormatVersion_CURRENT);
++  return anActual.str() == anExpected.str();
++}
++
++bool ReadBox(const TopoDS_Shape& theShape, gp_Pnt& theMin, gp_Pnt& theMax)
++{
++  if (theShape.IsNull() || theShape.ShapeType() != TopAbs_SOLID
++      || theShape.Orientation() != TopAbs_FORWARD || !theShape.Location().IsIdentity())
++  {
++    return false;
++  }
++
++  ShapeMap aVertices;
++  TopExp::MapShapes(theShape, TopAbs_VERTEX, aVertices);
++  if (aVertices.Extent() != 8)
++  {
++    return false;
++  }
++  Bnd_Box aBounds;
++  for (const TopoDS_Shape& aShape : aVertices)
++  {
++    aBounds.Add(BRep_Tool::Pnt(TopoDS::Vertex(aShape)));
++  }
++  if (aBounds.IsVoid() || aBounds.IsOpen())
++  {
++    return false;
++  }
++  theMin = aBounds.CornerMin();
++  theMax = aBounds.CornerMax();
++  return IsCanonical(theShape, BRepPrimAPI_MakeBox(theMin, theMax).Shape());
++}
++
++bool ReadCylinder(const TopoDS_Shape& theShape,
++                  const gp_Pnt&       theMin,
++                  const gp_Pnt&       theMax,
++                  const double        theClearance,
++                  Cylinder&           theCylinder)
++{
++  if (theShape.IsNull() || theShape.ShapeType() != TopAbs_SOLID
++      || theShape.Orientation() != TopAbs_FORWARD || !theShape.Location().IsIdentity())
++  {
++    return false;
++  }
++  ShapeMap aFaces;
++  TopExp::MapShapes(theShape, TopAbs_FACE, aFaces);
++  if (aFaces.Extent() != 3)
++  {
++    return false;
++  }
++  for (const TopoDS_Shape& aShape : aFaces)
++  {
++    const TopoDS_Face&        aFace = TopoDS::Face(aShape);
++    const BRepAdaptor_Surface aSurface(aFace);
++    if (aSurface.GetType() == GeomAbs_Cylinder)
++    {
++      theCylinder.Wall     = aFace;
++      theCylinder.Geometry = aSurface.Cylinder();
++      break;
++    }
++  }
++  if (theCylinder.Wall.IsNull() || !theCylinder.Geometry.Axis().Direction().IsEqual(gp::DZ(), 0))
++  {
++    return false;
++  }
++  const gp_Pnt& aBase    = theCylinder.Geometry.Location();
++  const double  aRadius  = theCylinder.Geometry.Radius();
++  const double  aHeight  = BRepAdaptor_Surface(theCylinder.Wall).LastVParameter();
++  const double  aPadding = aRadius + theClearance;
++  if (!std::isfinite(aHeight) || aRadius <= theClearance
++      || !(aBase.X() > theMin.X() + aPadding && aBase.X() < theMax.X() - aPadding
++           && aBase.Y() > theMin.Y() + aPadding && aBase.Y() < theMax.Y() - aPadding
++           && aBase.Z() < theMin.Z() - theClearance
++           && aBase.Z() + aHeight > theMax.Z() + theClearance))
++  {
++    return false;
++  }
++  const gp_Ax3&            aPosition = theCylinder.Geometry.Position();
++  BRepPrimAPI_MakeCylinder aCanonical(gp_Ax2(aBase, aPosition.Direction(), aPosition.XDirection()),
++                                      aRadius,
++                                      aHeight);
++  if (!IsCanonical(theShape, aCanonical.Shape()))
++  {
++    return false;
++  }
++  for (TopExp_Explorer anEdge(theCylinder.Wall, TopAbs_EDGE); anEdge.More(); anEdge.Next())
++  {
++    const TopoDS_Edge& anItem = TopoDS::Edge(anEdge.Current());
++    if (BRep_Tool::IsClosed(anItem, theCylinder.Wall))
++    {
++      theCylinder.Seam = anItem;
++      return true;
++    }
++  }
++  return false;
++}
++
++class PrismaticBuilder : public BOPAlgo_BOP
++{
++public:
++  using BOPAlgo_BOP::BOPAlgo_BOP;
++
++  void SetResult(const TopoDS_Shape&                   theResult,
++                 const occ::handle<BRepTools_History>& theHistory,
++                 NCollection_List<TopoDS_Shape>&&      theSections)
++  {
++    myShape   = theResult;
++    myHistory = theHistory;
++    Sections  = std::move(theSections);
++  }
++
++  NCollection_List<TopoDS_Shape> Sections;
++};
++
++void RecordHole(BRepTools_History&                theHistory,
++                const TopoDS_Shape&               theTool,
++                const Cylinder&                   theCylinder,
++                const TopoDS_Face&                theWall,
++                const std::array<TopoDS_Face, 2>& theCaps,
++                const std::array<TopoDS_Edge, 2>& theEdges,
++                const TopoDS_Edge&                theSeam)
++{
++  theHistory.AddModified(theCylinder.Wall, theWall);
++  theHistory.AddModified(theCylinder.Seam, theSeam.Oriented(TopAbs_FORWARD));
++  for (size_t i = 0; i < theCaps.size(); ++i)
++  {
++    const TopoDS_Edge&  anEdge  = theEdges[i];
++    const TopoDS_Vertex aVertex = TopExp::FirstVertex(anEdge);
++    theHistory.AddGenerated(theCaps[i], aVertex.Oriented(TopAbs_FORWARD));
++    theHistory.AddGenerated(theCaps[i], anEdge);
++    theHistory.AddGenerated(theCylinder.Wall, anEdge);
++    theHistory.AddGenerated(theCylinder.Seam, aVertex.Oriented(TopAbs_FORWARD));
++  }
++  ShapeMap aShapes;
++  TopExp::MapShapes(theTool, aShapes);
++  for (const TopoDS_Shape& aShape : aShapes)
++  {
++    if (BRepTools_History::IsSupportedType(aShape) && !aShape.IsSame(theCylinder.Wall)
++        && !aShape.IsSame(theCylinder.Seam))
++    {
++      theHistory.Remove(aShape);
++    }
++  }
++}
++} // namespace
++
++bool BRepAlgoAPI_PrismaticCut::Try(const NCollection_List<TopoDS_Shape>&         theObjects,
++                                   const NCollection_List<TopoDS_Shape>&         theTools,
++                                   const occ::handle<NCollection_BaseAllocator>& theAllocator,
++                                   bool                                          theFillHistory,
++                                   const Message_ProgressScope&                  theProgress,
++                                   std::unique_ptr<BOPAlgo_BOP>&                 theBuilder)
++try
++{
++  if (theObjects.Size() != 1 || theTools.IsEmpty())
++  {
++    return false;
++  }
++  const TopoDS_Shape& aStock = theObjects.First();
++  gp_Pnt              aMin, aMax;
++  if (!ReadBox(aStock, aMin, aMax))
++  {
++    return false;
++  }
++  const double          aClearance = 20 * Precision::Confusion();
++  std::vector<Cylinder> aCylinders;
++  aCylinders.reserve(theTools.Size());
++  for (const TopoDS_Shape& aTool : theTools)
++  {
++    Cylinder aCylinder;
++    if (theProgress.UserBreak() || !ReadCylinder(aTool, aMin, aMax, aClearance, aCylinder))
++    {
++      return false;
++    }
++    for (const Cylinder& anOther : aCylinders)
++    {
++      const double aDX     = aCylinder.Geometry.Location().X() - anOther.Geometry.Location().X();
++      const double aDY     = aCylinder.Geometry.Location().Y() - anOther.Geometry.Location().Y();
++      const double aRadius = aCylinder.Geometry.Radius() + anOther.Geometry.Radius() + aClearance;
++      if (!(aDX * aDX + aDY * aDY > aRadius * aRadius))
++      {
++        return false;
++      }
++    }
++    aCylinders.push_back(aCylinder);
++  }
++
++  std::array<TopoDS_Face, 2> aCaps;
++  TopoDS_Shell               aShell;
++  BRep_Builder               aTopology;
++  aTopology.MakeShell(aShell);
++  for (TopExp_Explorer aFaceIt(aStock, TopAbs_FACE); aFaceIt.More(); aFaceIt.Next())
++  {
++    const TopoDS_Face& aFace  = TopoDS::Face(aFaceIt.Current());
++    const gp_Pln       aPlane = BRepAdaptor_Surface(aFace).Plane();
++    if (std::abs(aPlane.Axis().Direction().Z()) == 1)
++    {
++      aCaps[aPlane.Location().Z() == aMin.Z() ? 0 : 1] = aFace;
++    }
++    else
++    {
++      aTopology.Add(aShell, aFace);
++    }
++  }
++  if (aCaps[0].IsNull() || aCaps[1].IsNull())
++  {
++    return false;
++  }
++
++  BRepBuilderAPI_MakeFace        aBottom(aCaps[0]);
++  BRepBuilderAPI_MakeFace        aTop(aCaps[1]);
++  occ::handle<BRepTools_History> aHistory;
++  if (theFillHistory)
++  {
++    aHistory = new BRepTools_History;
++  }
++  std::array<NCollection_List<TopoDS_Shape>, 2> aSections;
++  size_t                                        aCylIndex = 0;
++  for (const TopoDS_Shape& aTool : theTools)
++  {
++    const Cylinder&          aCylinder = aCylinders[aCylIndex++];
++    const gp_Pnt&            aPoint    = aCylinder.Geometry.Location();
++    const gp_Ax3&            aPosition = aCylinder.Geometry.Position();
++    BRepPrimAPI_MakeCylinder aClipped(
++      gp_Ax2(gp_Pnt(aPoint.X(), aPoint.Y(), aMin.Z()), gp::DZ(), aPosition.XDirection()),
++      aCylinder.Geometry.Radius(),
++      aMax.Z() - aMin.Z());
++    const TopoDS_Face aWall = aClipped.Face();
++    aTopology.Add(aShell, aWall.Reversed());
++    const TopoDS_Wire aBottomWire = BRepTools::OuterWire(aClipped.Cylinder().BottomFace());
++    const TopoDS_Wire aTopWire    = BRepTools::OuterWire(aClipped.Cylinder().TopFace());
++    aBottom.Add(TopoDS::Wire(aBottomWire.Reversed()));
++    aTop.Add(TopoDS::Wire(aTopWire.Reversed()));
++
++    const TopoDS_Edge aLowEdge =
++      TopoDS::Edge(TopExp_Explorer(aBottomWire, TopAbs_EDGE).Current().Oriented(TopAbs_FORWARD));
++    const TopoDS_Edge aHighEdge =
++      TopoDS::Edge(TopExp_Explorer(aTopWire, TopAbs_EDGE).Current().Oriented(TopAbs_FORWARD));
++    aSections[0].Append(aLowEdge);
++    aSections[1].Append(aHighEdge);
++    if (aHistory)
++    {
++      TopoDS_Edge aSeam;
++      for (TopExp_Explorer anEdge(aWall, TopAbs_EDGE); anEdge.More(); anEdge.Next())
++      {
++        const TopoDS_Edge& aCandidate = TopoDS::Edge(anEdge.Current());
++        if (BRep_Tool::IsClosed(aCandidate, aWall))
++        {
++          aSeam = aCandidate;
++          break;
++        }
++      }
++      if (aSeam.IsNull())
++      {
++        return false;
++      }
++      RecordHole(*aHistory, aTool, aCylinder, aWall, aCaps, {aLowEdge, aHighEdge}, aSeam);
++    }
++  }
++  aTopology.Add(aShell, aBottom.Face());
++  aTopology.Add(aShell, aTop.Face());
++  aShell.Closed(true);
++  TopoDS_Solid aSolid;
++  aTopology.MakeSolid(aSolid);
++  aTopology.Add(aSolid, aShell);
++  // The canonical primitives and the clearance checks prove that the new
++  // cap wires are simple, interior, and disjoint. Check the assembled topology.
++  if (!BRepCheck_Analyzer(aSolid, false).IsValid() || theProgress.UserBreak())
++  {
++    return false;
++  }
++  if (aHistory)
++  {
++    aHistory->AddModified(aStock, aSolid);
++    aHistory->AddModified(aCaps[0], aBottom.Face());
++    aHistory->AddModified(aCaps[1], aTop.Face());
++  }
++  TopoDS_Compound aResult;
++  aTopology.MakeCompound(aResult);
++  aTopology.Add(aResult, aSolid);
++
++  auto aBuilder = std::make_unique<PrismaticBuilder>(theAllocator);
++  aBuilder->SetArguments(theObjects);
++  aBuilder->SetTools(theTools);
++  aBuilder->SetOperation(BOPAlgo_CUT);
++  aBuilder->SetToFillHistory(theFillHistory);
++  aSections[0].Append(aSections[1]);
++  aBuilder->SetResult(aResult, aHistory, std::move(aSections[0]));
++  theBuilder = std::move(aBuilder);
++  return true;
++}
++catch (const Standard_Failure&)
++{
++  return false;
++}
++
++const NCollection_List<TopoDS_Shape>* BRepAlgoAPI_PrismaticCut::Sections(
++  const BOPAlgo_Builder& theBuilder)
++{
++  const auto* aBuilder = dynamic_cast<const PrismaticBuilder*>(&theBuilder);
++  return aBuilder != nullptr ? &aBuilder->Sections : nullptr;
++}
+diff --git a/src/ModelingAlgorithms/TKBO/BRepAlgoAPI/BRepAlgoAPI_PrismaticCut.pxx b/src/ModelingAlgorithms/TKBO/BRepAlgoAPI/BRepAlgoAPI_PrismaticCut.pxx
+new file mode 100644
+index 0000000000000000000000000000000000000000..13a630abd43eb5e4112ddf0f4345739280a4f1a8
+--- /dev/null
++++ b/src/ModelingAlgorithms/TKBO/BRepAlgoAPI/BRepAlgoAPI_PrismaticCut.pxx
+@@ -0,0 +1,34 @@
++// This file is part of Open CASCADE Technology software library.
++//
++// This library is free software; you can redistribute it and/or modify it under
++// the terms of the GNU Lesser General Public License version 2.1 as published
++// by the Free Software Foundation, with special exception defined in the file
++// OCCT_LGPL_EXCEPTION.txt. Consult the file LICENSE_LGPL_21.txt included in OCCT
++// distribution for complete text of the license and disclaimer of any warranty.
++//
++// Alternatively, this file may be used under the terms of Open CASCADE
++// commercial license or contractual agreement.
++
++#ifndef BRepAlgoAPI_PrismaticCut_HeaderFile
++#define BRepAlgoAPI_PrismaticCut_HeaderFile
++
++#include <BOPAlgo_BOP.hxx>
++
++#include <memory>
++
++namespace BRepAlgoAPI_PrismaticCut
++{
++//! Try a cut of a canonical axis-aligned box by separate canonical Z cylinders.
++//! The builder owns the constructed solid, analytic sections and history.
++bool Try(const NCollection_List<TopoDS_Shape>&         theObjects,
++         const NCollection_List<TopoDS_Shape>&         theTools,
++         const occ::handle<NCollection_BaseAllocator>& theAllocator,
++         bool                                          theFillHistory,
++         const Message_ProgressScope&                  theProgress,
++         std::unique_ptr<BOPAlgo_BOP>&                 theBuilder);
++
++//! Section edges for a result built by Try(), or null for a general builder.
++const NCollection_List<TopoDS_Shape>* Sections(const BOPAlgo_Builder& theBuilder);
++} // namespace BRepAlgoAPI_PrismaticCut
++
++#endif
+diff --git a/src/ModelingAlgorithms/TKBO/BRepAlgoAPI/FILES.cmake b/src/ModelingAlgorithms/TKBO/BRepAlgoAPI/FILES.cmake
+index d130bb460dca48832054d5a2e16d8f08bfd87f38..c41fea3f2cbb6e9a409401c5a3b1aecdabe2e2a1 100644
+--- a/src/ModelingAlgorithms/TKBO/BRepAlgoAPI/FILES.cmake
++++ b/src/ModelingAlgorithms/TKBO/BRepAlgoAPI/FILES.cmake
+@@ -18,6 +18,8 @@ set(OCCT_BRepAlgoAPI_FILES
+   BRepAlgoAPI_Defeaturing.hxx
+   BRepAlgoAPI_Fuse.cxx
+   BRepAlgoAPI_Fuse.hxx
++  BRepAlgoAPI_PrismaticCut.cxx
++  BRepAlgoAPI_PrismaticCut.pxx
+   BRepAlgoAPI_Section.cxx
+   BRepAlgoAPI_Section.hxx
+   BRepAlgoAPI_Splitter.cxx

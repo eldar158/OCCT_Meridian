@@ -1,0 +1,807 @@
+diff --git a/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder.cxx b/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder.cxx
+index 16bf032ba8dc2e30056566478554e728269b4718..f9cf24d269f7f176a581f71c1680b7d13d3f5e96 100644
+--- a/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder.cxx
++++ b/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder.cxx
+@@ -24,6 +24,26 @@
+ // code is involved and which license requirement needs to be resolved.
+ 
+ #include <Adaptor2d_Curve2d.hxx>
++#include <BOPAlgo_Splitter.hxx>
++#include <BRepAdaptor_Curve.hxx>
++#include <BRepAlgoAPI_Cut.hxx>
++#include <BRepBndLib.hxx>
++#include <BRepBuilderAPI_MakeEdge.hxx>
++#include <BRepBuilderAPI_MakeFace.hxx>
++#include <BRepBuilderAPI_MakeWire.hxx>
++#include <BRepCheck_Analyzer.hxx>
++#include <BRepTools.hxx>
++#include <BRepPrimAPI_MakeBox.hxx>
++#include <BRep_Tool.hxx>
++#include <ChFi3d.hxx>
++#include <ChFiKPart_ComputeData.hxx>
++#include <GCE2d_MakeSegment.hxx>
++#include <Geom_Surface.hxx>
++#include <Geom_TrimmedCurve.hxx>
++#include <NCollection_IndexedMap.hxx>
++#include <TopExp.hxx>
++#include <TopoDS_Compound.hxx>
++#include <TopoDS_Iterator.hxx>
+ #include <Blend_FuncInv.hxx>
+ #include <BRepBlend_Line.hxx>
+ #include <BRepLib.hxx>
+@@ -31,6 +51,7 @@
+ #include <ChFi3d_Builder.hxx>
+ #include <ChFi3d_Builder_0.hxx>
+ #include <ChFiDS_CommonPoint.hxx>
++#include <ChFiDS_Regul.hxx>
+ #include <ChFiDS_SurfData.hxx>
+ #include <NCollection_Sequence.hxx>
+ #include <NCollection_HSequence.hxx>
+@@ -61,6 +82,11 @@
+ #include <TopOpeBRepDS_HDataStructure.hxx>
+ #include <TopOpeBRepDS_Interference.hxx>
+ #include <TopOpeBRepDS_PointIterator.hxx>
++#include <TopOpeBRepDS_SolidSurfaceInterference.hxx>
++#include <TopOpeBRepDS_SurfaceCurveInterference.hxx>
++
++#include <algorithm>
++#include <utility>
+ 
+ //=================================================================================================
+ 
+@@ -168,6 +194,490 @@ void ChFi3d_Builder::ExtentAnalyse()
+ 
+ //=================================================================================================
+ 
++namespace
++{
++// Build the native blend face over the selected edge before its rails are
++// clipped against the input faces.
++TopoDS_Face makeBlendFace(const occ::handle<Geom_Surface>& theSurface,
++                          const ChFiDS_SurfData&           thePatch,
++                          const double                     theLength)
++{
++  const auto& aRail1 = thePatch.InterferenceOnS1().PCurveOnSurf();
++  const auto& aRail2 = thePatch.InterferenceOnS2().PCurveOnSurf();
++  if (aRail1.IsNull() || aRail2.IsNull())
++  {
++    return {};
++  }
++  const GCE2d_MakeSegment aFirst(aRail2->Value(0.), aRail1->Value(0.));
++  const GCE2d_MakeSegment aLast(aRail1->Value(theLength), aRail2->Value(theLength));
++  if (!aFirst.IsDone() || !aLast.IsDone())
++  {
++    return {};
++  }
++  BRepBuilderAPI_MakeEdge aSide1(aRail1, theSurface, 0., theLength);
++  BRepBuilderAPI_MakeEdge aSide2(aRail2, theSurface, 0., theLength);
++  BRepBuilderAPI_MakeEdge aBegin(aFirst.Value(), theSurface);
++  BRepBuilderAPI_MakeEdge anEnd(aLast.Value(), theSurface);
++  if (!aSide1.IsDone() || !aSide2.IsDone() || !aBegin.IsDone() || !anEnd.IsDone())
++  {
++    return {};
++  }
++  BRepBuilderAPI_MakeWire aWire(aSide1.Edge(),
++                                anEnd.Edge(),
++                                TopoDS::Edge(aSide2.Edge().Reversed()),
++                                aBegin.Edge());
++  if (!aWire.IsDone())
++  {
++    return {};
++  }
++  BRepBuilderAPI_MakeFace aFace(theSurface, aWire.Wire(), true);
++  if (!aFace.IsDone() || !BRepLib::BuildCurves3d(aFace.Face()))
++  {
++    return {};
++  }
++  return aFace.Face();
++}
++} // namespace
++
++//=================================================================================================
++
++bool ChFi3d_Builder::TrimObstacleBlend(const TopoDS_Vertex& theEnd, const TopoDS_Face& theWall)
++{
++  // At a shared end the regular corner builder joins the incident blends.
++  int anEndCount = 0;
++  for (const auto& aStripe : myListStripe)
++  {
++    const auto& aSpine = aStripe->Spine();
++    if (aSpine->FirstVertex().IsSame(theEnd) || aSpine->LastVertex().IsSame(theEnd))
++    {
++      ++anEndCount;
++      if (anEndCount > 1)
++      {
++        return false;
++      }
++    }
++  }
++
++  TopoDS_Shape anInput = myShape;
++  while (anInput.ShapeType() == TopAbs_COMPOUND)
++  {
++    TopoDS_Iterator aChild(anInput);
++    if (!aChild.More())
++    {
++      return false;
++    }
++    anInput = aChild.Value();
++    aChild.Next();
++    if (aChild.More())
++    {
++      return false;
++    }
++  }
++  if (anInput.ShapeType() != TopAbs_SOLID)
++  {
++    return false;
++  }
++
++  TopOpeBRepDS_DataStructure                                                     aData;
++  NCollection_IndexedDataMap<TopoDS_Shape, TopoDS_Face, TopTools_ShapeMapHasher> aPatches;
++  NCollection_List<TopoDS_Shape>                                                 aTools;
++  ChFiDS_TypeOfConcavity aConcavity = ChFiDS_Other;
++  Bnd_Box                aToolBounds;
++  for (const auto& aStripe : myListStripe)
++  {
++    const auto&        aSpine = aStripe->Spine();
++    TopAbs_Orientation aReference1, aReference2;
++    int                aChoice;
++    if (!StripeOrientations(aSpine, aReference1, aReference2, aChoice))
++    {
++      return false;
++    }
++    for (int anIndex = 1; anIndex <= aSpine->NbEdges(); ++anIndex)
++    {
++      const TopoDS_Edge&               aGuide = aSpine->Edges(anIndex);
++      occ::handle<BRepAdaptor_Surface> aSupport1, aSupport2;
++      ConexFaces(aSpine, anIndex, aSupport1, aSupport2);
++      const auto aConnection = ChFi3d::DefineConnectType(aGuide,
++                                                         aSupport1->Face(),
++                                                         aSupport2->Face(),
++                                                         Precision::Angular(),
++                                                         false);
++      if ((aConnection != ChFiDS_Concave && aConnection != ChFiDS_Convex)
++          || (aConcavity != ChFiDS_Other && aConcavity != aConnection))
++      {
++        return false;
++      }
++      aConcavity = aConnection;
++      if (!ChFi3d_KParticular(aSpine, anIndex, *aSupport1, *aSupport2))
++      {
++        return false;
++      }
++      TopAbs_Orientation anOrientation1 = aSupport1->Face().Orientation();
++      TopAbs_Orientation anOrientation2 = aSupport2->Face().Orientation();
++      ChFi3d::NextSide(anOrientation1, anOrientation2, aReference1, aReference2, aChoice);
++      occ::handle<ChFiDS_SurfData> aPatch = new ChFiDS_SurfData();
++      if (!ChFiKPart_ComputeData::Compute(aData,
++                                          aPatch,
++                                          aSupport1,
++                                          aSupport2,
++                                          anOrientation1,
++                                          anOrientation2,
++                                          aSpine,
++                                          anIndex))
++      {
++        return false;
++      }
++      const auto&       aSurface = aData.Surface(aPatch->Surf()).Surface();
++      const auto&       aCurve   = aSpine->CurrentElementarySpine(anIndex);
++      const TopoDS_Face aFace =
++        makeBlendFace(aSurface, *aPatch, aCurve.LastParameter() - aCurve.FirstParameter());
++      if (aFace.IsNull())
++      {
++        return false;
++      }
++      aTools.Append(aFace);
++      aPatches.Add(aGuide, aFace);
++      BRepBndLib::Add(aFace, aToolBounds);
++    }
++  }
++
++  const bool      toRemove  = aConcavity == ChFiDS_Convex;
++  TopoDS_Shape    aMaterial = anInput;
++  BRepAlgoAPI_Cut aComplement;
++  Bnd_Box         aBounds;
++  if (!toRemove)
++  {
++    BRepBndLib::Add(anInput, aBounds);
++    aBounds.Add(aToolBounds);
++    aBounds.Enlarge(tolapp3d);
++    const TopoDS_Shape aBox = BRepPrimAPI_MakeBox(aBounds.CornerMin(), aBounds.CornerMax()).Shape();
++    aComplement.SetArguments({aBox});
++    aComplement.SetTools({anInput});
++    aComplement.SetNonDestructive(true);
++    aComplement.Build();
++    if (!aComplement.IsDone())
++    {
++      return false;
++    }
++    aMaterial = aComplement.Shape();
++  }
++
++  BOPAlgo_Splitter aSplitter;
++  aSplitter.SetArguments({aMaterial});
++  aSplitter.SetTools(aTools);
++  aSplitter.SetNonDestructive(true);
++  aSplitter.Perform();
++  if (aSplitter.HasErrors())
++  {
++    return false;
++  }
++
++  using ShapeSet     = NCollection_Map<TopoDS_Shape, TopTools_ShapeMapHasher>;
++  auto collectImages = [&](const TopoDS_Shape& theShape, ShapeSet& theImages) {
++    auto collectSplitImages = [&](const TopoDS_Shape& theOriginal) {
++      theImages.Add(theOriginal);
++      for (const auto& anImage : aSplitter.Modified(theOriginal))
++      {
++        theImages.Add(anImage);
++      }
++    };
++    collectSplitImages(theShape);
++    if (!toRemove)
++    {
++      for (const auto& anImage : aComplement.Modified(theShape))
++      {
++        collectSplitImages(anImage);
++      }
++    }
++  };
++
++  ShapeSet aWallImages, aBlendImages;
++  collectImages(theWall, aWallImages);
++  NCollection_DataMap<TopoDS_Shape, int, TopTools_ShapeMapHasher> aGuideImages;
++  for (int aPatchIndex = 1; aPatchIndex <= aPatches.Extent(); ++aPatchIndex)
++  {
++    const auto& aFace = aPatches.FindFromIndex(aPatchIndex);
++    aBlendImages.Add(aFace);
++    for (const auto& anImage : aSplitter.Modified(aFace))
++    {
++      aBlendImages.Add(anImage);
++    }
++    ShapeSet anImages;
++    collectImages(aPatches.FindKey(aPatchIndex), anImages);
++    for (const auto& anImage : anImages)
++    {
++      aGuideImages.Bind(anImage, aPatchIndex);
++    }
++  }
++
++  BRep_Builder    aBuilder;
++  TopoDS_Compound aChange;
++  aBuilder.MakeCompound(aChange);
++  NCollection_Map<int> aCoveredGuides;
++  bool                 hasWall = false;
++
++  // Keep regions bounded by the native blend which meet the selected edges.
++  // The wall must be part of the selected regions.
++  for (TopExp_Explorer aCell(aSplitter.Shape(), TopAbs_SOLID); aCell.More(); aCell.Next())
++  {
++    bool hasBlendFace = false;
++    bool hasWallFace  = false;
++    for (TopExp_Explorer aFace(aCell.Current(), TopAbs_FACE); aFace.More(); aFace.Next())
++    {
++      hasBlendFace |= aBlendImages.Contains(aFace.Current());
++      hasWallFace |= aWallImages.Contains(aFace.Current());
++    }
++    if (!hasBlendFace)
++    {
++      continue;
++    }
++
++    bool hasGuide = false;
++    for (TopExp_Explorer anEdge(aCell.Current(), TopAbs_EDGE); anEdge.More(); anEdge.Next())
++    {
++      if (const int* anIndex = aGuideImages.Seek(anEdge.Current()))
++      {
++        aCoveredGuides.Add(*anIndex);
++        hasGuide = true;
++      }
++    }
++    if (!hasGuide)
++    {
++      continue;
++    }
++    if (!toRemove)
++    {
++      Bnd_Box aCellBounds;
++      BRepBndLib::Add(aCell.Current(), aCellBounds);
++      const gp_Pnt aMin = aCellBounds.CornerMin(), aMax = aCellBounds.CornerMax();
++      const gp_Pnt aLower = aBounds.CornerMin(), anUpper = aBounds.CornerMax();
++      const double aTol = Precision::Confusion();
++      if (aMin.X() <= aLower.X() + aTol || aMin.Y() <= aLower.Y() + aTol
++          || aMin.Z() <= aLower.Z() + aTol || aMax.X() >= anUpper.X() - aTol
++          || aMax.Y() >= anUpper.Y() - aTol || aMax.Z() >= anUpper.Z() - aTol)
++      {
++        return false;
++      }
++    }
++    aBuilder.Add(aChange, aCell.Current());
++    hasWall |= hasWallFace;
++  }
++  if (!hasWall || aCoveredGuides.Extent() != aPatches.Extent())
++  {
++    return false;
++  }
++
++  // Load the trimmed blend into the same interference data used by FilDS.
++  // The splitter supplies the bounded pieces and their source topology.
++  using ShapeOrigins = NCollection_DataMap<TopoDS_Shape, TopoDS_Shape, TopTools_ShapeMapHasher>;
++  ShapeOrigins aSourceFaces, aSourceEdges, aSourceVertices;
++  auto         bindImages = [&](TopAbs_ShapeEnum theType, ShapeOrigins& theSources) {
++    for (TopExp_Explorer anOriginal(anInput, theType); anOriginal.More(); anOriginal.Next())
++    {
++      ShapeSet anImages;
++      collectImages(anOriginal.Current(), anImages);
++      for (const auto& anImage : anImages)
++      {
++        if (!theSources.IsBound(anImage))
++        {
++          theSources.Bind(anImage, anOriginal.Current());
++        }
++      }
++    }
++  };
++  bindImages(TopAbs_FACE, aSourceFaces);
++  bindImages(TopAbs_EDGE, aSourceEdges);
++  bindImages(TopAbs_VERTEX, aSourceVertices);
++
++  auto  aTrimmedDS = occ::handle<TopOpeBRepDS_HDataStructure>(new TopOpeBRepDS_HDataStructure());
++  auto& aDS        = aTrimmedDS->ChangeDS();
++  const int aSolidIndex = aDS.AddShape(anInput);
++  NCollection_DataMap<TopoDS_Shape, int, TopTools_ShapeMapHasher> aSurfaces, aPoints;
++  NCollection_DataMap<TopoDS_Shape, NCollection_List<int>, TopTools_ShapeMapHasher> aGenerated;
++  using ShapeAncestors = NCollection_IndexedDataMap<TopoDS_Shape,
++                                                    NCollection_List<TopoDS_Shape>,
++                                                    TopTools_ShapeMapHasher>;
++  ShapeAncestors                 aFaceCells, anEdgeFaces, aVertexEdges;
++  NCollection_List<ChFiDS_Regul> aRegularities;
++  NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> aChangeFaces;
++  TopExp::MapShapes(aChange, TopAbs_FACE, aChangeFaces);
++  TopExp::MapShapesAndUniqueAncestors(aChange, TopAbs_FACE, TopAbs_SOLID, aFaceCells);
++  TopExp::MapShapesAndUniqueAncestors(aChange, TopAbs_EDGE, TopAbs_FACE, anEdgeFaces);
++  TopExp::MapShapesAndUniqueAncestors(aChange, TopAbs_VERTEX, TopAbs_EDGE, aVertexEdges);
++
++  for (int i = 1; i <= aPatches.Extent(); ++i)
++  {
++    ShapeSet anImages;
++    collectImages(aPatches.FindFromIndex(i), anImages);
++    auto& aGeneratedForEdge = aGenerated.TryBound(aPatches.FindKey(i), NCollection_List<int>());
++    for (const auto& anImage : anImages)
++    {
++      const int aFaceIndex = aFaceCells.FindIndex(anImage);
++      if (aFaceIndex == 0 || aFaceCells.FindFromIndex(aFaceIndex).Extent() != 1)
++      {
++        continue;
++      }
++      const auto& aFace         = TopoDS::Face(aChangeFaces(aChangeFaces.FindIndex(anImage)));
++      int*        aSurfaceIndex = aSurfaces.ChangeSeek(aFace);
++      if (aSurfaceIndex == nullptr)
++      {
++        const int anIndex = aDS.AddSurface(
++          TopOpeBRepDS_Surface(BRep_Tool::Surface(aFace), BRep_Tool::Tolerance(aFace)));
++        aSurfaceIndex = aSurfaces.Bound(aFace, anIndex);
++        const auto anOrientation =
++          toRemove ? TopAbs::Reverse(aFace.Orientation()) : aFace.Orientation();
++        aDS.ChangeShapeInterferences(aSolidIndex)
++          .Append(new TopOpeBRepDS_SolidSurfaceInterference(TopOpeBRepDS_Transition(anOrientation),
++                                                            TopOpeBRepDS_SOLID,
++                                                            aSolidIndex,
++                                                            TopOpeBRepDS_SURFACE,
++                                                            anIndex));
++      }
++      aGeneratedForEdge.Append(*aSurfaceIndex);
++    }
++    if (aGeneratedForEdge.IsEmpty())
++    {
++      return false;
++    }
++  }
++
++  for (int i = 1; i <= anEdgeFaces.Extent(); ++i)
++  {
++    const auto& aNeighbors = anEdgeFaces.FindFromIndex(i);
++    if (std::none_of(aNeighbors.begin(), aNeighbors.end(), [&](const TopoDS_Shape& aFace) {
++          return aSurfaces.IsBound(aFace);
++        }))
++    {
++      continue;
++    }
++    const auto anEdge = TopoDS::Edge(anEdgeFaces.FindKey(i).Oriented(TopAbs_FORWARD));
++    double     aFirst, aLast;
++    const auto aCurve = BRep_Tool::Curve(anEdge, aFirst, aLast);
++    if (aCurve.IsNull())
++    {
++      return false;
++    }
++    const int aCurveIndex =
++      aDS.AddCurve(TopOpeBRepDS_Curve(new Geom_TrimmedCurve(aCurve, aFirst, aLast),
++                                      BRep_Tool::Tolerance(anEdge)));
++    TopoDS_Vertex aVertices[2];
++    TopExp::Vertices(anEdge, aVertices[0], aVertices[1]);
++    for (int aVertexNumber = 0; aVertexNumber < 2; ++aVertexNumber)
++    {
++      const auto& aVertex = aVertices[aVertexNumber];
++      if (aVertex.IsNull())
++      {
++        return false;
++      }
++      const bool   isFirst     = aVertexNumber == 0;
++      const auto   aTransition = isFirst ? TopAbs_FORWARD : TopAbs_REVERSED;
++      const double aParameter  = isFirst ? aFirst : aLast;
++      if (const auto* anOriginal = aSourceVertices.Seek(aVertex))
++      {
++        aDS.ChangeCurveInterferences(aCurveIndex)
++          .Append(
++            ChFi3d_FilVertexInDS(aTransition, aCurveIndex, aDS.AddShape(*anOriginal), aParameter));
++        continue;
++      }
++      const int* aPointIndex = aPoints.Seek(aVertex);
++      if (aPointIndex == nullptr)
++      {
++        const gp_Pnt aPoint = BRep_Tool::Pnt(aVertex);
++        aPointIndex =
++          aPoints.Bound(aVertex,
++                        aDS.AddPoint(TopOpeBRepDS_Point(aPoint, BRep_Tool::Tolerance(aVertex))));
++        // The split segments retain the source edge's parameterization.
++        // A point cuts an original edge only where the selected cells stop.
++        NCollection_DataMap<TopoDS_Shape, std::pair<double, int>, TopTools_ShapeMapHasher>
++          anEdgeCuts;
++        for (const auto& aSegment : aVertexEdges.FindFromKey(aVertex))
++        {
++          if (const auto* aSource = aSourceEdges.Seek(aSegment))
++          {
++            const auto   aPart    = TopoDS::Edge(aSegment);
++            const double aSection = BRep_Tool::Parameter(aVertex, aPart);
++            auto&        aCut     = anEdgeCuts.TryBound(*aSource, std::make_pair(aSection, 0));
++            aCut.second |=
++              aVertex.IsSame(TopExp::FirstVertex(TopoDS::Edge(aPart.Oriented(TopAbs_FORWARD)))) ? 1
++                                                                                                : 2;
++          }
++        }
++        for (decltype(anEdgeCuts)::Iterator it(anEdgeCuts); it.More(); it.Next())
++        {
++          const auto& aCut = it.Value();
++          if (aCut.second != 3)
++          {
++            const int anEdgeIndex = aDS.AddShape(it.Key());
++            aDS.ChangeShapeInterferences(anEdgeIndex)
++              .Append(ChFi3d_FilPointInDS(aCut.second == 1 ? TopAbs_REVERSED : TopAbs_FORWARD,
++                                          anEdgeIndex,
++                                          *aPointIndex,
++                                          aCut.first));
++          }
++        }
++      }
++      aDS.ChangeCurveInterferences(aCurveIndex)
++        .Append(ChFi3d_FilPointInDS(aTransition, aCurveIndex, *aPointIndex, aParameter));
++    }
++
++    if (aNeighbors.Extent() != 2)
++    {
++      return false;
++    }
++    ChFiDS_Regul aRegularity;
++    aRegularity.SetCurve(aCurveIndex);
++    bool isFirstFace = true;
++    for (const auto& aNeighbor : aNeighbors)
++    {
++      const auto         aFace         = TopoDS::Face(aNeighbor);
++      TopAbs_Orientation anOrientation = BRepTools::OriEdgeInFace(anEdge, aFace);
++      double             aLow, aHigh;
++      auto               aPCurve = BRep_Tool::CurveOnSurface(anEdge, aFace, aLow, aHigh);
++      if (aPCurve.IsNull())
++      {
++        return false;
++      }
++      const int* aSurface = aSurfaces.Seek(aFace);
++      int        aSupport;
++      if (aSurface != nullptr)
++      {
++        aSupport = *aSurface;
++        aDS.ChangeSurfaceInterferences(*aSurface).Append(
++          ChFi3d_FilCurveInDS(aCurveIndex, *aSurface, aPCurve, anOrientation));
++      }
++      else if (const auto* aSource = aSourceFaces.Seek(aFace))
++      {
++        const auto aSourceFace = TopoDS::Face(*aSource);
++        aSupport               = aDS.AddShape(aSourceFace);
++        aDS.ChangeShapeInterferences(aSupport).Append(
++          ChFi3d_FilCurveInDS(aCurveIndex, aSupport, aPCurve, TopAbs::Reverse(anOrientation)));
++      }
++      else
++      {
++        return false;
++      }
++      if (isFirstFace)
++      {
++        aRegularity.SetS1(aSupport, aSurface == nullptr);
++        isFirstFace = false;
++      }
++      else
++      {
++        aRegularity.SetS2(aSupport, aSurface == nullptr);
++      }
++    }
++    aRegularities.Append(aRegularity);
++  }
++
++  myDS                 = aTrimmedDS;
++  myRegul              = std::move(aRegularities);
++  myEVIMap             = std::move(aGenerated);
++  myHasTrimmedObstacle = true;
++  return true;
++}
++
++//=================================================================================================
++
+ void ChFi3d_Builder::Compute()
+ {
+ 
+@@ -180,7 +690,6 @@ void ChFi3d_Builder::Compute()
+ 
+   Reset();
+   myDS                             = new TopOpeBRepDS_HDataStructure();
+-  TopOpeBRepDS_DataStructure& DStr = myDS->ChangeDS();
+   done                             = true;
+   hasresult                        = false;
+ 
+@@ -217,6 +726,13 @@ void ChFi3d_Builder::Compute()
+     {
+       OCC_CATCH_SIGNALS
+       PerformSetOfSurf(itel.ChangeValue());
++      if (myHasTrimmedObstacle)
++      {
++        // The trim covers all selected contours and supplies their interferences.
++        badstripes.Clear();
++        done = true;
++        break;
++      }
+     }
+     catch (Standard_Failure const& anException)
+     {
+@@ -240,7 +756,7 @@ void ChFi3d_Builder::Compute()
+   done = (badstripes.IsEmpty());
+ 
+   // construct fillets on each vertex + feed the Ds
+-  if (done)
++  if (done && !myHasTrimmedObstacle)
+   {
+     int j;
+     for (j = 1; j <= myVDataMap.Extent(); j++)
+@@ -272,6 +788,7 @@ void ChFi3d_Builder::Compute()
+     }
+   }
+ 
++  TopOpeBRepDS_DataStructure& DStr = myDS->ChangeDS();
+   NCollection_Map<int> MapIndSo;
+   TopExp_Explorer      expso(myShape, TopAbs_SOLID);
+   for (; expso.More(); expso.Next())
+@@ -290,7 +807,8 @@ void ChFi3d_Builder::Compute()
+   if (done)
+   {
+     int i1;
+-    for (itel.Initialize(myListStripe), i1 = 0; itel.More(); itel.Next(), i1++)
++    for (itel.Initialize(myListStripe), i1 = 0; !myHasTrimmedObstacle && itel.More();
++         itel.Next(), i1++)
+     {
+       const occ::handle<ChFiDS_Stripe>& st = itel.Value();
+       // 05/02/02 akm vvv : (OCC119) First we'll check ain't there
+@@ -406,6 +924,13 @@ void ChFi3d_Builder::Compute()
+         int                 indsol   = It.Key();
+         const TopoDS_Shape& curshape = DStr.Shape(indsol);
+         myCoup->MergeSolid(curshape, TopAbs_IN);
++        if (myHasTrimmedObstacle && myCoup->Merged(curshape, TopAbs_IN).IsEmpty())
++        {
++          myObstacleStripe->Spine()->SetErrorStatus(ChFiDS_Error);
++          badstripes.Append(myObstacleStripe);
++          done = false;
++          return;
++        }
+       }
+ 
+       int i = 1, n = DStr.NbShapes();
+@@ -524,6 +1049,12 @@ void ChFi3d_Builder::Compute()
+       }
+     }
+   }
++  if (done && !myObstacleStripe.IsNull() && !BRepCheck_Analyzer(myShapeResult).IsValid())
++  {
++    myObstacleStripe->Spine()->SetErrorStatus(ChFiDS_Error);
++    badstripes.Append(myObstacleStripe);
++    done = false;
++  }
+ }
+ 
+ //=======================================================================
+@@ -734,6 +1265,8 @@ void ChFi3d_Builder::PerformFilletOnVertex(const int Index)
+ void ChFi3d_Builder::Reset()
+ {
+   done = false;
++  myHasTrimmedObstacle = false;
++  myObstacleStripe.Nullify();
+   myVDataMap.Clear();
+   myRegul.Clear();
+   myEVIMap.Clear();
+diff --git a/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder.hxx b/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder.hxx
+index ab5614b1af8cb9ba4ae7bb927896cf623a5c8cf3..c8c6937c8d63cd8083ff038343896c020421f653 100644
+--- a/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder.hxx
++++ b/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder.hxx
+@@ -817,7 +817,8 @@ private:
+                                 occ::handle<BRepAdaptor_Surface>&   HSbis,
+                                 gp_Pnt2d&                           Pbis,
+                                 const bool                          Decroch,
+-                                const TopoDS_Vertex&                Vref) const;
++                                const TopoDS_Vertex&                Vref,
++                                TopoDS_Face&                        theHitWall) const;
+ 
+   Standard_EXPORT void StartSol(const occ::handle<ChFiDS_Stripe>&      S,
+                                 const occ::handle<ChFiDS_ElSpine>&     HGuide,
+@@ -838,6 +839,10 @@ private:
+   //! than default initial value.
+   Standard_EXPORT void UpdateTolesp();
+ 
++  bool TrimObstacleBlend(const TopoDS_Vertex& theEnd, const TopoDS_Face& theWall);
++
++  bool                           myHasTrimmedObstacle = false;
++  occ::handle<ChFiDS_Stripe>     myObstacleStripe;
+   TopoDS_Shape                   myShape;
+   double                         angular;
+   NCollection_List<TopoDS_Shape> myGenerated;
+diff --git a/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder_2.cxx b/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder_2.cxx
+index 535877902dc04d9a8a5c03850f9f8494453df850..76a914688804506e495886e9325e83f1a129e77d 100644
+--- a/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder_2.cxx
++++ b/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder_2.cxx
+@@ -1201,7 +1201,8 @@ bool ChFi3d_Builder::StartSol(
+   occ::handle<BRepAdaptor_Surface>&   HSBis, // Face of support
+   gp_Pnt2d&                           PBis,  // and its point
+   const bool                          decroch,
+-  const TopoDS_Vertex&                Vref) const
++  const TopoDS_Vertex&                Vref,
++  TopoDS_Face&                        theHitWall) const
+ {
+   RecP       = false;
+   RecS       = false;
+@@ -1531,6 +1532,10 @@ bool ChFi3d_Builder::StartSol(
+         {
+           if (ex.Current().IsSame(Vref))
+           {
++            if (!aCommonPoint.IsVertex() || !aCommonPoint.Vertex().IsSame(Vref))
++            {
++              theHitWall = Fv;
++            }
+             c1obstacle = false;
+             break;
+           }
+@@ -2401,6 +2406,7 @@ void ChFi3d_Builder::PerformSetOfSurfOnElSpine(const occ::handle<ChFiDS_ElSpine>
+   double First   = wf;
+   double Last    = wl;
+   bool   Ok1 = true, Ok2 = true;
++  TopoDS_Face aHitWall;
+   // Restore the next KPart if it exists
+   TopoDS_Vertex Vref;
+   if (ref.IsNull() && raf.IsNull())
+@@ -2462,7 +2468,8 @@ void ChFi3d_Builder::PerformSetOfSurfOnElSpine(const occ::handle<ChFiDS_ElSpine>
+                    HS3,
+                    pp3,
+                    decroch1,
+-                   Vref);
++                   Vref,
++                   aHitWall);
+     Ok2 = StartSol(Spine,
+                    HS2,
+                    pp2,
+@@ -2480,7 +2487,8 @@ void ChFi3d_Builder::PerformSetOfSurfOnElSpine(const occ::handle<ChFiDS_ElSpine>
+                    HS4,
+                    pp4,
+                    decroch2,
+-                   Vref);
++                   Vref,
++                   aHitWall);
+     HC1.Nullify();
+     HC2.Nullify();
+ 
+@@ -2537,6 +2545,7 @@ void ChFi3d_Builder::PerformSetOfSurfOnElSpine(const occ::handle<ChFiDS_ElSpine>
+   while (!fini)
+   {
+     // are these the ends (no extension on periodic).
++    aHitWall.Nullify();
+     Ok1 = true, Ok2 = true;
+     if (!Spine->IsPeriodic())
+     {
+@@ -2608,7 +2617,8 @@ void ChFi3d_Builder::PerformSetOfSurfOnElSpine(const occ::handle<ChFiDS_ElSpine>
+                      HS3,
+                      pp3,
+                      decroch1,
+-                     Vref);
++                     Vref,
++                     aHitWall);
+       Ok2 = StartSol(Spine,
+                      HS2,
+                      pp2,
+@@ -2626,7 +2636,18 @@ void ChFi3d_Builder::PerformSetOfSurfOnElSpine(const occ::handle<ChFiDS_ElSpine>
+                      HS4,
+                      pp4,
+                      decroch2,
+-                     Vref);
++                     Vref,
++                     aHitWall);
++    }
++
++    // A hit inside the neighboring edge may occur before the blend reaches its end.
++    if (!Simul && !aHitWall.IsNull())
++    {
++      myObstacleStripe = Stripe;
++      if (TrimObstacleBlend(Vref, aHitWall))
++      {
++        return;
++      }
+     }
+ 
+     // No more connected faces. Construction of the tangent plane to continue the path
+@@ -3426,6 +3447,10 @@ void ChFi3d_Builder::PerformSetOfKGen(occ::handle<ChFiDS_Stripe>& Stripe, const
+   for (; ILES.More(); ILES.Next())
+   {
+     PerformSetOfSurfOnElSpine(ILES.Value(), Stripe, It1, It2, Simul);
++    if (myHasTrimmedObstacle)
++    {
++      return;
++    }
+   }
+   if (!Simul)
+   {
+@@ -4014,7 +4039,7 @@ void ChFi3d_Builder::PerformSetOfSurf(occ::handle<ChFiDS_Stripe>& Stripe, const
+ 
+   PerformSetOfKGen(Stripe, Simul);
+ 
+-  if (!Simul)
++  if (!Simul && !myHasTrimmedObstacle)
+   {
+     ChFi3d_MakeExtremities(Stripe, DStr, myEFMap, tolapp3d, tol2d);
+   }
+diff --git a/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder_C2.cxx b/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder_C2.cxx
+index beaa56305b2749683bf7a73ecc19fa6ed903cc46..82bd3ac333c1c396fa16eabfeb1e919ce80193d7 100644
+--- a/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder_C2.cxx
++++ b/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder_C2.cxx
+@@ -30,6 +30,7 @@
+ #include <BRepTopAdaptor_TopolTool.hxx>
+ #include <ChFi3d_Builder.hxx>
+ #include <ChFi3d_Builder_0.hxx>
++#include <ChFiDS_ChamfSpine.hxx>
+ #include <ChFiDS_CommonPoint.hxx>
+ #include <ChFiDS_FaceInterference.hxx>
+ #include <ChFiDS_SurfData.hxx>
+@@ -183,6 +184,21 @@ bool ChFi3d_Builder::PerformTwoCornerbyInter(const int Index)
+                                true);
+   if (!Okvisavis)
+   {
++    const auto& aSpine1 = Corner1->Spine();
++    const auto& aSpine2 = Corner2->Spine();
++    if (Corner1 != Corner2 && aSpine1->IsKind(STANDARD_TYPE(ChFiDS_ChamfSpine))
++        && aSpine2->IsKind(STANDARD_TYPE(ChFiDS_ChamfSpine)))
++    {
++      const TopoDS_Edge& anEdge1 = aSpine1->Edges(isfirst1 ? 1 : aSpine1->NbEdges());
++      const TopoDS_Edge& anEdge2 = aSpine2->Edges(isfirst2 ? 1 : aSpine2->NbEdges());
++      // Use the same tangent limit as the two-corner fillet.
++      if (ChFi3d_AngleEdge(Vtx, anEdge1, anEdge2) < M_PI / 180.0)
++      {
++        done = true;
++        PerformMoreThreeCorner(Index, 2);
++        return done;
++      }
++    }
+ #ifdef OCCT_DEBUG
+     std::cout << "TwoCorner : pas de face commune" << std::endl;
+ #endif
+diff --git a/src/ModelingAlgorithms/TKFillet/EXTERNLIB.cmake b/src/ModelingAlgorithms/TKFillet/EXTERNLIB.cmake
+index 91e63cdb5101d827abbfbc236242ba0c891909e2..258ba44d80d0e06c67fe73bb63793f8002b97c7a 100644
+--- a/src/ModelingAlgorithms/TKFillet/EXTERNLIB.cmake
++++ b/src/ModelingAlgorithms/TKFillet/EXTERNLIB.cmake
+@@ -11,4 +11,5 @@ set(OCCT_TKFillet_EXTERNAL_LIBS
+   TKBool
+   TKShHealing
+   TKBO
++  TKPrim
+ )

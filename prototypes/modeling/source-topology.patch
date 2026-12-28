@@ -1,0 +1,64 @@
+diff --git a/src/ModelingAlgorithms/TKBO/BOPDS/BOPDS_DS.cxx b/src/ModelingAlgorithms/TKBO/BOPDS/BOPDS_DS.cxx
+index cc419529b..243675539 100644
+--- a/src/ModelingAlgorithms/TKBO/BOPDS/BOPDS_DS.cxx
++++ b/src/ModelingAlgorithms/TKBO/BOPDS/BOPDS_DS.cxx
+@@ -292,7 +292,8 @@ void BOPDS_DS::Init(const double theFuzz)
+   myRanges.SetIncrement(myArguments.Length());
+   myLines.SetIncrement(THE_INITIAL_LINES_INCREMENT);
+ 
+-  int i1 = 0;
++  const int aFirstNewShapeIndex = NbShapes();
++  int       i1                  = 0;
+   for (const TopoDS_Shape& aShape : myArguments)
+   {
+     if (myMapShapeIndex.IsBound(aShape))
+@@ -300,7 +301,7 @@ void BOPDS_DS::Init(const double theFuzz)
+       continue;
+     }
+ 
+-    InitShape(Append(aShape), aShape);
++    InitShape(Append(aShape), aShape, aFirstNewShapeIndex);
+     const int i2 = NbShapes() - 1;
+     myRanges.Append(BOPDS_IndexRange(i1, i2));
+     i1 = i2 + 1;
+@@ -325,7 +326,9 @@ void BOPDS_DS::Init(const double theFuzz)
+ 
+ //=================================================================================================
+ 
+-void BOPDS_DS::InitShape(const int theShapeInfoIndex, const TopoDS_Shape& theShape)
++void BOPDS_DS::InitShape(const int           theShapeInfoIndex,
++                        const TopoDS_Shape& theShape,
++                        const int           theFirstNewShapeIndex)
+ {
+   BOPDS_ShapeInfo& aShapeInfo = ChangeShapeInfo(theShapeInfoIndex);
+   aShapeInfo.SetShapeType(theShape.ShapeType());
+@@ -343,7 +346,13 @@ void BOPDS_DS::InitShape(const int theShapeInfoIndex, const TopoDS_Shape& theSha
+     const int*          anExistingIndex = myMapShapeIndex.Seek(aSubShape);
+     const int           aSubShapeIndex  = (anExistingIndex ? *anExistingIndex : Append(aSubShape));
+ 
+-    InitShape(aSubShapeIndex, aSubShape);
++    // The stored child indices depend on shape identity and location. A new
++    // occurrence with another orientation has the same children in the same order.
++    // Keep visiting records that were already in the DS before this initialization.
++    if (!anExistingIndex || aSubShapeIndex < theFirstNewShapeIndex)
++    {
++      InitShape(aSubShapeIndex, aSubShape, theFirstNewShapeIndex);
++    }
+     if (anExistingSubShapeIndices.Add(aSubShapeIndex))
+     {
+       aSubShapeIndices.Append(aSubShapeIndex);
+diff --git a/src/ModelingAlgorithms/TKBO/BOPDS/BOPDS_DS.hxx b/src/ModelingAlgorithms/TKBO/BOPDS/BOPDS_DS.hxx
+index b52481dc1..fbffcc830 100644
+--- a/src/ModelingAlgorithms/TKBO/BOPDS/BOPDS_DS.hxx
++++ b/src/ModelingAlgorithms/TKBO/BOPDS/BOPDS_DS.hxx
+@@ -434,7 +434,9 @@ private:
+   //! having IN state for the face
+   void InitFaceInfoIn(const int theIndex);
+ 
+-  void InitShape(const int theIndex, const TopoDS_Shape& theS);
++  void InitShape(const int           theShapeInfoIndex,
++                 const TopoDS_Shape& theShape,
++                 const int           theFirstNewShapeIndex);
+ 
+   bool CheckCoincidence(const occ::handle<BOPDS_PaveBlock>& thePB1,
+                         const occ::handle<BOPDS_PaveBlock>& thePB2,

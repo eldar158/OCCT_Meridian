@@ -1,0 +1,582 @@
+diff --git a/src/ModelingAlgorithms/TKBO/BOPAlgo/BOPAlgo_BuilderFace.cxx b/src/ModelingAlgorithms/TKBO/BOPAlgo/BOPAlgo_BuilderFace.cxx
+index 72ccfbcd5eb27dabc385feb3ea5b94bfc82fd0f8..1fe5837ce759c1c3b4ac0a613bacbac51ff50424 100644
+--- a/src/ModelingAlgorithms/TKBO/BOPAlgo/BOPAlgo_BuilderFace.cxx
++++ b/src/ModelingAlgorithms/TKBO/BOPAlgo/BOPAlgo_BuilderFace.cxx
+@@ -50,7 +50,11 @@
+ static bool IsGrowthWire(const TopoDS_Shape&,
+                          const NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher>&);
+ 
+-static bool IsInside(const TopoDS_Shape&, const TopoDS_Shape&, occ::handle<IntTools_Context>&);
++using FaceEdgeMap = NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher>;
++static bool IsInside(const TopoDS_Shape&,
++                     const TopoDS_Shape&,
++                     occ::handle<IntTools_Context>&,
++                     const FaceEdgeMap* = nullptr);
+ static void MakeInternalWires(const NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher>&,
+                               NCollection_List<TopoDS_Shape>&);
+ 
+@@ -506,7 +510,13 @@ void BOPAlgo_BuilderFace::PerformAreas(const Message_ProgressRange& theRange)
+ 
+     aSelector.Clear();
+     aSelector.SetBox(Bnd_Tools::Bnd2BVH(aBox));
+-    aSelector.Select();
++    if (!aSelector.Select())
++    {
++      continue;
++    }
++
++    FaceEdgeMap aFaceEdges;
++    TopExp::MapShapes(aFace, TopAbs_EDGE, aFaceEdges);
+ 
+     const NCollection_List<int>&    aLI = aSelector.Indices();
+     NCollection_List<int>::Iterator aItLI(aLI);
+@@ -515,7 +525,7 @@ void BOPAlgo_BuilderFace::PerformAreas(const Message_ProgressRange& theRange)
+       int                 k     = aItLI.Value();
+       const TopoDS_Shape& aHole = aHoleFaces(k);
+       // Check if it is inside
+-      if (!IsInside(aHole, aFace, myContext))
++      if (!IsInside(aHole, aFace, myContext, &aFaceEdges))
+       {
+         continue;
+       }
+@@ -696,6 +706,8 @@ void BOPAlgo_BuilderFace::PerformInternalShapes(const Message_ProgressRange& the
+ 
+     // Collect edges inside the face
+     NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> anEdgesInside;
++    FaceEdgeMap                                                   aFaceEdges;
++    TopExp::MapShapes(aF, TopAbs_EDGE, aFaceEdges);
+ 
+     const NCollection_List<int>&    aLI = aSelector.Indices();
+     NCollection_List<int>::Iterator itLI(aLI);
+@@ -708,7 +720,7 @@ void BOPAlgo_BuilderFace::PerformInternalShapes(const Message_ProgressRange& the
+       }
+ 
+       const TopoDS_Edge& aE = TopoDS::Edge(anEdgesMap(nE));
+-      if (IsInside(aE, aF, myContext))
++      if (IsInside(aE, aF, myContext, &aFaceEdges))
+       {
+         anEdgesInside.Add(aE);
+         aMEDone.Add(nE);
+@@ -841,14 +853,19 @@ void MakeInternalWires(const NCollection_IndexedMap<TopoDS_Shape, TopTools_Shape
+ 
+ bool IsInside(const TopoDS_Shape&            theWire,
+               const TopoDS_Shape&            theF,
+-              occ::handle<IntTools_Context>& theContext)
++              occ::handle<IntTools_Context>& theContext,
++              const FaceEdgeMap*             theFaceEdges)
+ {
+   // Check if the wire is located inside the face:
+   // take unique point from the wire and classify it relatively the face
+ 
+   // Avoid edges of the face
+-  NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> aFaceEdgesMap;
+-  TopExp::MapShapes(theF, TopAbs_EDGE, aFaceEdgesMap);
++  FaceEdgeMap aFaceEdges;
++  if (theFaceEdges == nullptr)
++  {
++    TopExp::MapShapes(theF, TopAbs_EDGE, aFaceEdges);
++    theFaceEdges = &aFaceEdges;
++  }
+ 
+   // Get classification tool from the context
+   const TopoDS_Face& aF          = TopoDS::Face(theF);
+@@ -867,7 +884,7 @@ bool IsInside(const TopoDS_Shape&            theWire,
+       continue;
+     }
+ 
+-    if (aFaceEdgesMap.Contains(aE))
++    if (theFaceEdges->Contains(aE))
+     {
+       // Face contains the edge from the wire, thus the wire cannot be
+       // inside that face.
+diff --git a/src/ModelingAlgorithms/TKBO/BOPAlgo/BOPAlgo_BuilderSolid.cxx b/src/ModelingAlgorithms/TKBO/BOPAlgo/BOPAlgo_BuilderSolid.cxx
+index 3428268d92388fa75394dad318a9f9cab3c709b8..b9a0f40bf80f22b46031c27d6eab7ba9cd5af3b5 100644
+--- a/src/ModelingAlgorithms/TKBO/BOPAlgo/BOPAlgo_BuilderSolid.cxx
++++ b/src/ModelingAlgorithms/TKBO/BOPAlgo/BOPAlgo_BuilderSolid.cxx
+@@ -49,7 +49,11 @@
+ static bool IsGrowthShell(const TopoDS_Shape&,
+                           const NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher>&);
+ static bool IsHole(const TopoDS_Shape&, occ::handle<IntTools_Context>&);
+-static bool IsInside(const TopoDS_Shape&, const TopoDS_Shape&, occ::handle<IntTools_Context>&);
++using SolidEdgeMap = NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher>;
++static bool IsInside(const TopoDS_Shape&,
++                     const TopoDS_Shape&,
++                     occ::handle<IntTools_Context>&,
++                     const SolidEdgeMap* = nullptr);
+ static void MakeInternalShells(const NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher>&,
+                                NCollection_List<TopoDS_Shape>&);
+ 
+@@ -501,14 +505,20 @@ void BOPAlgo_BuilderSolid::PerformAreas(const Message_ProgressRange& theRange)
+     aSelector.SetBVHSet(&aBBTree);
+     aSelector.Select();
+ 
+-    const NCollection_List<int>&    aLI = aSelector.Indices();
+-    NCollection_List<int>::Iterator aItLI(aLI);
+-    for (; aItLI.More(); aItLI.Next())
++    const NCollection_List<int>& aLI = aSelector.Indices();
++    if (aLI.IsEmpty())
+     {
+-      int                 k     = aItLI.Value();
+-      const TopoDS_Shape& aHole = aHoleShells(k);
++      continue;
++    }
++
++    SolidEdgeMap aSolidEdges;
++    TopExp::MapShapes(aSolid, TopAbs_EDGE, aSolidEdges);
++
++    for (const int aHoleIndex : aLI)
++    {
++      const TopoDS_Shape& aHole = aHoleShells(aHoleIndex);
+       // Check if it is inside
+-      if (!IsInside(aHole, aSolid, myContext))
++      if (!IsInside(aHole, aSolid, myContext, &aSolidEdges))
+       {
+         continue;
+       }
+@@ -834,7 +844,8 @@ bool IsHole(const TopoDS_Shape& theS2, occ::handle<IntTools_Context>& theContext
+ 
+ bool IsInside(const TopoDS_Shape&            theS1,
+               const TopoDS_Shape&            theS2,
+-              occ::handle<IntTools_Context>& theContext)
++              occ::handle<IntTools_Context>& theContext,
++              const SolidEdgeMap*            theBounds)
+ {
+   TopExp_Explorer aExp;
+   TopAbs_State    aState;
+@@ -850,11 +861,15 @@ bool IsInside(const TopoDS_Shape&            theS1,
+   }
+   else
+   {
+-    NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> aBounds;
+-    TopExp::MapShapes(*pS2, TopAbs_EDGE, aBounds);
++    SolidEdgeMap aBounds;
++    if (theBounds == nullptr)
++    {
++      TopExp::MapShapes(*pS2, TopAbs_EDGE, aBounds);
++      theBounds = &aBounds;
++    }
+     const TopoDS_Face& aF = (*(TopoDS_Face*)(&aExp.Current()));
+     aState =
+-      BOPTools_AlgoTools::ComputeState(aF, *pS2, Precision::Confusion(), aBounds, theContext);
++      BOPTools_AlgoTools::ComputeState(aF, *pS2, Precision::Confusion(), *theBounds, theContext);
+   }
+   return (aState == TopAbs_IN);
+ }
+diff --git a/src/ModelingAlgorithms/TKBO/BOPDS/BOPDS_DS.cxx b/src/ModelingAlgorithms/TKBO/BOPDS/BOPDS_DS.cxx
+index cc419529b81e2d411d034a94241a9a90a31f482e..ae60517de01c24658ba4b964ac1ea949e5bc8074 100644
+--- a/src/ModelingAlgorithms/TKBO/BOPDS/BOPDS_DS.cxx
++++ b/src/ModelingAlgorithms/TKBO/BOPDS/BOPDS_DS.cxx
+@@ -332,18 +332,22 @@ void BOPDS_DS::InitShape(const int theShapeInfoIndex, const TopoDS_Shape& theSha
+   NCollection_List<int>& aSubShapeIndices = aShapeInfo.ChangeSubShapes();
+ 
+   NCollection_Map<int> anExistingSubShapeIndices;
+-  for (const auto& aSubShapeIndex : aSubShapeIndices)
+-  {
+-    anExistingSubShapeIndices.Add(aSubShapeIndex);
+-  }
+-
+   for (TopoDS_Iterator aShapeIter(theShape); aShapeIter.More(); aShapeIter.Next())
+   {
+     const TopoDS_Shape& aSubShape       = aShapeIter.Value();
+     const int*          anExistingIndex = myMapShapeIndex.Seek(aSubShape);
+-    const int           aSubShapeIndex  = (anExistingIndex ? *anExistingIndex : Append(aSubShape));
+-
+-    InitShape(aSubShapeIndex, aSubShape);
++    int                 aSubShapeIndex;
++    if (anExistingIndex)
++    {
++      // Shape indices ignore orientation. The same TShape at the same
++      // location has the same child indices through every parent.
++      aSubShapeIndex = *anExistingIndex;
++    }
++    else
++    {
++      aSubShapeIndex = Append(aSubShape);
++      InitShape(aSubShapeIndex, aSubShape);
++    }
+     if (anExistingSubShapeIndices.Add(aSubShapeIndex))
+     {
+       aSubShapeIndices.Append(aSubShapeIndex);
+diff --git a/src/ModelingAlgorithms/TKBO/IntTools/IntTools_FClass2d.cxx b/src/ModelingAlgorithms/TKBO/IntTools/IntTools_FClass2d.cxx
+index 1ac1ade150d9a44998b60e4b479234f41a4c32a2..8ec8f6f6b4a3aeefe9aeae69d5a0041e39795466 100644
+--- a/src/ModelingAlgorithms/TKBO/IntTools/IntTools_FClass2d.cxx
++++ b/src/ModelingAlgorithms/TKBO/IntTools/IntTools_FClass2d.cxx
+@@ -15,13 +15,14 @@
+ // commercial license or contractual agreement.
+ 
+ #include <BRep_Tool.hxx>
+-#include <BRepAdaptor_Curve.hxx>
++#include <Adaptor3d_CurveOnSurface.hxx>
+ #include <BRepAdaptor_Curve2d.hxx>
+ #include <BRepAdaptor_Surface.hxx>
+ #include <BRepClass_FaceClassifier.hxx>
+ #include <BRepTools_WireExplorer.hxx>
+ #include <CSLib_Class2d.hxx>
+ #include <ElCLib.hxx>
++#include <Geom2dAdaptor_Curve.hxx>
+ #include <Geom2dInt_Geom2dCurveTool.hxx>
+ #include <GeomAbs_SurfaceType.hxx>
+ #include <GeomInt.hxx>
+@@ -34,7 +35,6 @@
+ #include <NCollection_Sequence.hxx>
+ #include <gp_Vec2d.hxx>
+ #include <Standard_Integer.hxx>
+-#include <NCollection_DataMap.hxx>
+ #include <TopAbs_Orientation.hxx>
+ #include <TopExp.hxx>
+ #include <TopExp_Explorer.hxx>
+@@ -79,8 +79,8 @@ void IntTools_FClass2d::Init(const TopoDS_Face& aFace, const double TolUV)
+   bool   WireIsNotEmpty, Ancienpnt3dinitialise, degenerated;
+   int    firstpoint, NbEdges;
+   int    iX, aNbs1, nbs, Avant, BadWire;
+-  double u, du, Tole, Tol, pfbid, plbid;
+-  double FlecheU, FlecheV, TolVertex1, TolVertex;
++  double u, du, pfbid, plbid;
++  double FlecheU, FlecheV;
+   double uFirst, uLast;
+   double aPrCf, aPrCf2;
+   //
+@@ -92,9 +92,6 @@ void IntTools_FClass2d::Init(const TopoDS_Face& aFace, const double TolUV)
+   occ::handle<Geom2d_Curve>      aC2D;
+   gp_Pnt                         Ancienpnt3d;
+   NCollection_Sequence<gp_Pnt2d> SeqPnt2d;
+-  NCollection_DataMap<int, int>  anIndexMap;
+-  NCollection_Sequence<gp_Vec2d> aD1Prev;
+-  NCollection_Sequence<gp_Vec2d> aD1Next;
+   //
+   aPrCf    = Precision::Confusion();
+   aPrCf2   = aPrCf * aPrCf;
+@@ -103,11 +100,9 @@ void IntTools_FClass2d::Init(const TopoDS_Face& aFace, const double TolUV)
+   Toluv = TolUV;
+   Face  = aFace;
+   Face.Orientation(TopAbs_FORWARD);
+-  occ::handle<BRepAdaptor_Surface> surf = new BRepAdaptor_Surface();
+-  surf->Initialize(aFace, false);
++  const BRepAdaptor_Surface        surf(aFace, false);
++  occ::handle<GeomAdaptor_Surface> aLocalSurface;
+   //
+-  Tole = 0.;
+-  Tol  = 0.;
+   Umin = Vmin = RealLast();
+   Umax = Vmax = -Umin;
+   BadWire     = 0;
+@@ -124,16 +119,11 @@ void IntTools_FClass2d::Init(const TopoDS_Face& aFace, const double TolUV)
+     firstpoint            = 1;
+     FlecheU               = 0.;
+     FlecheV               = 0.;
+-    TolVertex1            = 0.;
+-    TolVertex             = 0.;
+     WireIsNotEmpty        = false;
+     Ancienpnt3dinitialise = false;
+     Ancienpnt3d.SetCoord(0., 0., 0.);
+     //
+     SeqPnt2d.Clear();
+-    anIndexMap.Clear();
+-    aD1Prev.Clear();
+-    aD1Next.Clear();
+     //
+     // NbEdges
+     NbEdges = 0;
+@@ -160,8 +150,14 @@ void IntTools_FClass2d::Init(const TopoDS_Face& aFace, const double TolUV)
+         return;
+       }
+       //
+-      BRepAdaptor_Curve2d C(edge, Face);
+-      BRepAdaptor_Curve   C3d;
++      const occ::handle<Geom2dAdaptor_Curve> aCurve2d = new Geom2dAdaptor_Curve(aC2D, pfbid, plbid);
++      const Geom2dAdaptor_Curve&             C        = *aCurve2d;
++      Adaptor3d_CurveOnSurface               C3d;
++      // Use the same curve-on-surface evaluator and location as BRepAdaptor_Curve,
++      // reusing the retrieved pcurve and the face's unlocated surface adaptor.
++      const auto value3d = [&C3d, &surf](double theParameter) {
++        return C3d.Value(theParameter).Transformed(surf.Trsf());
++      };
+       //------------------------------------------
+       degenerated = false;
+       if (BRep_Tool::Degenerated(edge) || BRep_Tool::IsClosed(edge, Face))
+@@ -171,37 +167,22 @@ void IntTools_FClass2d::Init(const TopoDS_Face& aFace, const double TolUV)
+       //
+       TopExp::Vertices(edge, Va, Vb);
+       //
+-      TolVertex1 = 0.;
+-      TolVertex  = 0.;
+-      if (Va.IsNull())
++      if (Va.IsNull() || Vb.IsNull())
+       {
+         degenerated = true;
+       }
+-      else
+-      {
+-        TolVertex1 = BRep_Tool::Tolerance(Va);
+-      }
+-      if (Vb.IsNull())
+-      {
+-        degenerated = true;
+-      }
+-      else
+-      {
+-        TolVertex = BRep_Tool::Tolerance(Vb);
+-      }
+-      //
+-      if (TolVertex < TolVertex1)
+-      {
+-        TolVertex = TolVertex1;
+-      }
+       //
+       //-- Verification of cases when forgotten to code degenereted
+       if (!degenerated)
+       {
+         // check that whole curve is located in vicinity of its middle point
+         // (within sphere of Precision::Confusion() diameter)
+-        C3d.Initialize(edge, Face);
+-        gp_Pnt P3da       = C3d.Value(0.5 * (pfbid + plbid));
++        if (aLocalSurface.IsNull())
++        {
++          aLocalSurface = new GeomAdaptor_Surface(surf.Surface().Surface());
++        }
++        C3d.Load(aCurve2d, aLocalSurface);
++        gp_Pnt P3da       = value3d(0.5 * (pfbid + plbid));
+         du                = plbid - pfbid;
+         const int NBSTEPS = 10;
+         double    aPrec2  = 0.25 * Precision::Confusion() * Precision::Confusion();
+@@ -209,7 +190,7 @@ void IntTools_FClass2d::Init(const TopoDS_Face& aFace, const double TolUV)
+         for (int i = 0; i <= NBSTEPS; i++)
+         {
+           double U    = pfbid + i * du / NBSTEPS;
+-          gp_Pnt P3db = C3d.Value(U);
++          gp_Pnt P3db = value3d(U);
+           double aR2  = P3da.SquareDistance(P3db);
+           if (aR2 > aPrec2)
+           {
+@@ -219,11 +200,6 @@ void IntTools_FClass2d::Init(const TopoDS_Face& aFace, const double TolUV)
+         }
+       } // if(!degenerated)
+       //-- ----------------------------------------
+-      Tole = BRep_Tool::Tolerance(edge);
+-      if (Tole > Tol)
+-      {
+-        Tol = Tole;
+-      }
+       //
+       // NbSamples +> nbs
+       nbs = Geom2dInt_Geom2dCurveTool::NbSamples(C);
+@@ -305,7 +281,7 @@ void IntTools_FClass2d::Init(const TopoDS_Face& aFace, const double TolUV)
+         aDstX = RealLast();
+         if (!degenerated)
+         {
+-          P3d = C3d.Value(u);
++          P3d = value3d(u);
+           if (!SeqPnt2d.IsEmpty())
+           {
+             if (Ancienpnt3dinitialise)
+@@ -323,7 +299,7 @@ void IntTools_FClass2d::Init(const TopoDS_Face& aFace, const double TolUV)
+             double aDstX1;
+             gp_Pnt MidP3d;
+             //
+-            MidP3d = C3d.Value(0.5 * (u + aPrms(iX - 1)));
++            MidP3d = value3d(0.5 * (u + aPrms(iX - 1)));
+             aDstX1 = P3d.SquareDistance(MidP3d);
+             if (aDstX1 < aPrCf2)
+             {
+@@ -376,47 +352,6 @@ void IntTools_FClass2d::Init(const TopoDS_Face& aFace, const double TolUV)
+         firstpoint = 2;
+       }
+       WireIsNotEmpty = true;
+-      // Append the derivative of the first parameter.
+-      double   aU = aPrms(1);
+-      gp_Pnt2d aP;
+-      gp_Vec2d aV;
+-
+-      C.D1(aU, aP, aV);
+-
+-      if (Or == TopAbs_REVERSED)
+-      {
+-        aV.Reverse();
+-      }
+-
+-      aD1Next.Append(aV);
+-
+-      // Append the derivative of the last parameter.
+-      aU = aPrms(aNbs1);
+-      C.D1(aU, aP, aV);
+-
+-      if (Or == TopAbs_REVERSED)
+-      {
+-        aV.Reverse();
+-      }
+-
+-      if (NbEdges > 0)
+-      {
+-        aD1Prev.Append(aV);
+-      }
+-      else
+-      {
+-        aD1Prev.Prepend(aV);
+-      }
+-
+-      // Fill the map anIndexMap.
+-      if (Avant > 0)
+-      {
+-        anIndexMap.Bind(Avant, aD1Next.Length());
+-      }
+-      else
+-      {
+-        anIndexMap.Bind(1, aD1Next.Length());
+-      }
+     } // for(;aWExp.More(); aWExp.Next()) {
+     // ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     //
+@@ -585,9 +520,10 @@ void IntTools_FClass2d::Init(const TopoDS_Face& aFace, const double TolUV)
+       TabOrien(1) = -1;
+     }
+ 
+-    if (surf->GetType() == GeomAbs_Cone || surf->GetType() == GeomAbs_Cylinder
+-        || surf->GetType() == GeomAbs_Torus || surf->GetType() == GeomAbs_Sphere
+-        || surf->GetType() == GeomAbs_SurfaceOfRevolution)
++    const GeomAbs_SurfaceType aSurfaceType = surf.GetType();
++    if (aSurfaceType == GeomAbs_Cone || aSurfaceType == GeomAbs_Cylinder
++        || aSurfaceType == GeomAbs_Torus || aSurfaceType == GeomAbs_Sphere
++        || aSurfaceType == GeomAbs_SurfaceOfRevolution)
+     {
+       double uuu = M_PI + M_PI - (Umax - Umin);
+       if (uuu < 0)
+@@ -602,7 +538,7 @@ void IntTools_FClass2d::Init(const TopoDS_Face& aFace, const double TolUV)
+       U1 = U2 = 0.0;
+     }
+ 
+-    if (surf->GetType() == GeomAbs_Torus)
++    if (aSurfaceType == GeomAbs_Torus)
+     {
+       double uuu = M_PI + M_PI - (Vmax - Vmin);
+       if (uuu < 0)
+@@ -649,13 +585,12 @@ TopAbs_State IntTools_FClass2d::Perform(const gp_Pnt2d& _Puv, const bool Recadre
+   double       vv      = v;
+   TopAbs_State aStatus = TopAbs_UNKNOWN;
+ 
+-  occ::handle<BRepAdaptor_Surface> surf = new BRepAdaptor_Surface();
+-  surf->Initialize(Face, false);
++  const BRepAdaptor_Surface surf(Face, false);
+ 
+-  const bool   IsUPer  = surf->IsUPeriodic();
+-  const bool   IsVPer  = surf->IsVPeriodic();
+-  const double uperiod = IsUPer ? surf->UPeriod() : 0.0;
+-  const double vperiod = IsVPer ? surf->VPeriod() : 0.0;
++  const bool   IsUPer  = surf.IsUPeriodic();
++  const bool   IsVPer  = surf.IsVPeriodic();
++  const double uperiod = IsUPer ? surf.UPeriod() : 0.0;
++  const double vperiod = IsVPer ? surf.VPeriod() : 0.0;
+ 
+   bool urecadre, vrecadre, bUseClassifier;
+   int  dedans = 1;
+@@ -729,8 +664,8 @@ TopAbs_State IntTools_FClass2d::Perform(const gp_Pnt2d& _Puv, const bool Recadre
+       double aURes, aVRes, aFCTol;
+       bool   bUIn, bVIn;
+       //
+-      aURes = surf->UResolution(Toluv);
+-      aVRes = surf->VResolution(Toluv);
++      aURes = surf.UResolution(Toluv);
++      aVRes = surf.VResolution(Toluv);
+       //
+       bUIn = (u >= Umin) && (u <= Umax);
+       bVIn = (v >= Vmin) && (v <= Vmax);
+@@ -820,12 +755,11 @@ TopAbs_State IntTools_FClass2d::TestOnRestriction(const gp_Pnt2d& _Puv,
+   double v  = _Puv.Y();
+   double uu = u, vv = v;
+ 
+-  occ::handle<BRepAdaptor_Surface> surf = new BRepAdaptor_Surface();
+-  surf->Initialize(Face, false);
+-  const bool   IsUPer   = surf->IsUPeriodic();
+-  const bool   IsVPer   = surf->IsVPeriodic();
+-  const double uperiod  = IsUPer ? surf->UPeriod() : 0.0;
+-  const double vperiod  = IsVPer ? surf->VPeriod() : 0.0;
++  const BRepAdaptor_Surface surf(Face, false);
++  const bool                IsUPer   = surf.IsUPeriodic();
++  const bool                IsVPer   = surf.IsVPeriodic();
++  const double              uperiod  = IsUPer ? surf.UPeriod() : 0.0;
++  const double              vperiod  = IsVPer ? surf.VPeriod() : 0.0;
+   TopAbs_State aStatus  = TopAbs_UNKNOWN;
+   bool         urecadre = false, vrecadre = false;
+   int          dedans = 1;
+diff --git a/src/ModelingAlgorithms/TKTopAlgo/BRepClass3d/BRepClass3d_SClassifier.cxx b/src/ModelingAlgorithms/TKTopAlgo/BRepClass3d/BRepClass3d_SClassifier.cxx
+index a7bed33d08d06d21945793ff34f56dcb801afda9..bca26b128a67366c136f11ce2b053226405934e4 100644
+--- a/src/ModelingAlgorithms/TKTopAlgo/BRepClass3d/BRepClass3d_SClassifier.cxx
++++ b/src/ModelingAlgorithms/TKTopAlgo/BRepClass3d/BRepClass3d_SClassifier.cxx
+@@ -231,7 +231,6 @@ void BRepClass3d_SClassifier::Perform(BRepClass3d_SolidExplorer& SolidExplorer,
+ 
+   NCollection_IndexedDataMap<TopoDS_Shape, NCollection_List<TopoDS_Shape>, TopTools_ShapeMapHasher>
+     mapEF;
+-  TopExp::MapShapesAndAncestors(SolidExplorer.GetShape(), TopAbs_EDGE, TopAbs_FACE, mapEF);
+ 
+   BRepClass3d_BndBoxTreeSelectorLine aSelectorLine(aMapEV);
+ 
+@@ -328,7 +327,13 @@ void BRepClass3d_SClassifier::Perform(BRepClass3d_SolidExplorer& SolidExplorer,
+       double      param = 0.0;
+       TopoDS_Edge EE;
+       double      Lpar = RealLast();
+-      for (int i = 1; i <= aSelectorLine.GetNbEdgeParam(); i++)
++      const int   aNbEdgeParams = aSelectorLine.GetNbEdgeParam();
++      if (aNbEdgeParams > 0 && mapEF.IsEmpty())
++      {
++        // Face transitions need edge ancestry only when the ray actually hits an edge.
++        TopExp::MapShapesAndAncestors(SolidExplorer.GetShape(), TopAbs_EDGE, TopAbs_FACE, mapEF);
++      }
++      for (int i = 1; i <= aNbEdgeParams; i++)
+       {
+         // Line and edge.
+         aSelectorLine.GetEdgeParam(i, EE, param, Lpar);
+diff --git a/src/ModelingAlgorithms/TKTopAlgo/IntCurvesFace/IntCurvesFace_Intersector.cxx b/src/ModelingAlgorithms/TKTopAlgo/IntCurvesFace/IntCurvesFace_Intersector.cxx
+index d1176bf2c00b7f734bf94af9879b52dcb3d8d707..f876194307827494574dfb3703b2023d6dce889f 100644
+--- a/src/ModelingAlgorithms/TKTopAlgo/IntCurvesFace/IntCurvesFace_Intersector.cxx
++++ b/src/ModelingAlgorithms/TKTopAlgo/IntCurvesFace/IntCurvesFace_Intersector.cxx
+@@ -231,21 +231,28 @@ void IntCurvesFace_Intersector::InternalCall(const IntCurveSurface_HInter& HICS,
+ {
+   if (HICS.IsDone() && HICS.NbPoints() > 0)
+   {
+-    // Calculate tolerance for 2d classifier
+-    double          mintol3d = BRep_Tool::Tolerance(face);
+-    double          maxtol3d = mintol3d;
+-    double          mintol2d = Tol, maxtol2d = Tol;
+-    TopExp_Explorer anExp(face, TopAbs_EDGE);
+-    for (; anExp.More(); anExp.Next())
++    double          maxtol3d = 0.0;
++    double          mintol2d = 0.0, maxtol2d = 0.0;
++    TopExp_Explorer anExp;
++    if (myUseBoundTol)
+     {
+-      double curtol = BRep_Tool::Tolerance(TopoDS::Edge(anExp.Current()));
+-      mintol3d      = std::min(mintol3d, curtol);
+-      maxtol3d      = std::max(maxtol3d, curtol);
++      // The solid classifier requests zero tolerance in UV. Only inspect the
++      // face's edge tolerances when they will be used for classification.
++      double mintol3d = BRep_Tool::Tolerance(face);
++      maxtol3d        = mintol3d;
++      for (anExp.Init(face, TopAbs_EDGE); anExp.More(); anExp.Next())
++      {
++        const double curtol = BRep_Tool::Tolerance(TopoDS::Edge(anExp.Current()));
++        mintol3d            = std::min(mintol3d, curtol);
++        maxtol3d            = std::max(maxtol3d, curtol);
++      }
++      const double minres =
++        std::max(Hsurface->UResolution(mintol3d), Hsurface->VResolution(mintol3d));
++      const double maxres =
++        std::max(Hsurface->UResolution(maxtol3d), Hsurface->VResolution(maxtol3d));
++      mintol2d = std::max(minres, Tol);
++      maxtol2d = std::max(maxres, Tol);
+     }
+-    double minres = std::max(Hsurface->UResolution(mintol3d), Hsurface->VResolution(mintol3d));
+-    double maxres = std::max(Hsurface->UResolution(maxtol3d), Hsurface->VResolution(maxtol3d));
+-    mintol2d      = std::max(minres, Tol);
+-    maxtol2d      = std::max(maxres, Tol);
+     //
+     occ::handle<BRepTopAdaptor_TopolTool> anAdditionalTool;
+     for (int index = HICS.NbPoints(); index >= 1; index--)
+@@ -253,8 +260,7 @@ void IntCurvesFace_Intersector::InternalCall(const IntCurveSurface_HInter& HICS,
+       const IntCurveSurface_IntersectionPoint& HICSPointindex = HICS.Point(index);
+       gp_Pnt2d                                 Puv(HICSPointindex.U(), HICSPointindex.V());
+ 
+-      // TopAbs_State currentstate = myTopolTool->Classify(Puv,Tol);
+-      TopAbs_State currentstate = myTopolTool->Classify(Puv, !myUseBoundTol ? 0 : mintol2d);
++      TopAbs_State currentstate = myTopolTool->Classify(Puv, mintol2d);
+       if (myUseBoundTol && currentstate == TopAbs_OUT && maxtol2d > mintol2d)
+       {
+         if (anAdditionalTool.IsNull())

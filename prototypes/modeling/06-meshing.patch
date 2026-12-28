@@ -1,0 +1,147 @@
+diff --git a/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_BaseMeshAlgo.cxx b/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_BaseMeshAlgo.cxx
+index 97b0eaefe..9a8274b31 100644
+--- a/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_BaseMeshAlgo.cxx
++++ b/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_BaseMeshAlgo.cxx
+@@ -44,7 +44,19 @@ void BRepMesh_BaseMeshAlgo::Perform(const IMeshData::IFaceHandle& theDFace,
+ 
+     myDFace      = theDFace;
+     myParameters = theParameters;
+-    myAllocator  = new NCollection_IncAllocator(IMeshData::MEMORY_BLOCK_SIZE_HUGE);
++    bool isSmallFace = theDFace->WiresNb() == 1;
++    if (isSmallFace)
++    {
++      const IMeshData::IWireHandle& aWire = theDFace->GetWire(0);
++      size_t aNbPoints = 0;
++      for (int i = 0; i < aWire->EdgesNb() && aNbPoints <= 32; ++i)
++      {
++        aNbPoints += aWire->GetEdge(i)->GetCurve()->ParametersNb();
++      }
++      isSmallFace = aNbPoints <= 32;
++    }
++    myAllocator = isSmallFace ? new NCollection_IncAllocator
++                              : new NCollection_IncAllocator(IMeshData::MEMORY_BLOCK_SIZE_HUGE);
+     myStructure  = new BRepMesh_DataStructureOfDelaun(myAllocator);
+     myNodesMap   = new VectorOfPnt(256, myAllocator);
+     myUsedNodes  = new DMapOfIntegerInteger(1, myAllocator);
+diff --git a/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_Delaun.cxx b/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_Delaun.cxx
+index faaa1abff..53010db74 100644
+--- a/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_Delaun.cxx
++++ b/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_Delaun.cxx
+@@ -142,6 +142,17 @@ public:
+ private:
+   NCollection_LinearVector<Frame> myFrames; // Container of frames.
+ };
++// Small faces need only a few temporary nodes and links. Use the normal
++// growing allocator for them and keep the large blocks for larger meshes.
++static occ::handle<NCollection_IncAllocator> scratchAllocator(const int theNbNodes)
++{
++  if (theNbNodes <= 32)
++  {
++    return new NCollection_IncAllocator;
++  }
++  return new NCollection_IncAllocator(IMeshData::MEMORY_BLOCK_SIZE_HUGE);
++}
++
+ } // anonymous namespace
+ 
+ //=================================================================================================
+@@ -166,8 +177,7 @@ BRepMesh_Delaun::BRepMesh_Delaun(const occ::handle<BRepMesh_DataStructureOfDelau
+ // purpose  : Creates the triangulation with an empty Mesh data structure
+ //=======================================================================
+ BRepMesh_Delaun::BRepMesh_Delaun(IMeshData::Array1OfVertexOfDelaun& theVertices)
+-    : myCircles(theVertices.Length(),
+-                new NCollection_IncAllocator(IMeshData::MEMORY_BLOCK_SIZE_HUGE)),
++    : myCircles(theVertices.Length(), scratchAllocator(theVertices.Length())),
+       mySupVert(3),
+       myInitCircles(false)
+ {
+@@ -187,8 +197,7 @@ BRepMesh_Delaun::BRepMesh_Delaun(IMeshData::Array1OfVertexOfDelaun& theVertices)
+ BRepMesh_Delaun::BRepMesh_Delaun(const occ::handle<BRepMesh_DataStructureOfDelaun>& theOldMesh,
+                                  IMeshData::Array1OfVertexOfDelaun&                 theVertices)
+     : myMeshData(theOldMesh),
+-      myCircles(theVertices.Length(),
+-                new NCollection_IncAllocator(IMeshData::MEMORY_BLOCK_SIZE_HUGE)),
++      myCircles(theVertices.Length(), scratchAllocator(theVertices.Length())),
+       mySupVert(3),
+       myInitCircles(false)
+ {
+@@ -205,8 +214,7 @@ BRepMesh_Delaun::BRepMesh_Delaun(const occ::handle<BRepMesh_DataStructureOfDelau
+ BRepMesh_Delaun::BRepMesh_Delaun(const occ::handle<BRepMesh_DataStructureOfDelaun>& theOldMesh,
+                                  IMeshData::VectorOfInteger& theVertexIndices)
+     : myMeshData(theOldMesh),
+-      myCircles(theVertexIndices.Length(),
+-                new NCollection_IncAllocator(IMeshData::MEMORY_BLOCK_SIZE_HUGE)),
++      myCircles(theVertexIndices.Length(), scratchAllocator(theVertexIndices.Length())),
+       mySupVert(3),
+       myInitCircles(false)
+ {
+@@ -222,8 +230,7 @@ BRepMesh_Delaun::BRepMesh_Delaun(const occ::handle<BRepMesh_DataStructureOfDelau
+                                  const int                   theCellsCountU,
+                                  const int                   theCellsCountV)
+     : myMeshData(theOldMesh),
+-      myCircles(theVertexIndices.Length(),
+-                new NCollection_IncAllocator(IMeshData::MEMORY_BLOCK_SIZE_HUGE)),
++      myCircles(theVertexIndices.Length(), scratchAllocator(theVertexIndices.Length())),
+       mySupVert(3),
+       myInitCircles(false)
+ {
+@@ -412,8 +419,7 @@ void BRepMesh_Delaun::deleteTriangle(const int                       theIndex,
+ void BRepMesh_Delaun::compute(IMeshData::VectorOfInteger& theVertexIndexes)
+ {
+   // Insertion of edges of super triangles in the list of free edges:
+-  occ::handle<NCollection_IncAllocator> aAllocator =
+-    new NCollection_IncAllocator(IMeshData::MEMORY_BLOCK_SIZE_HUGE);
++  occ::handle<NCollection_IncAllocator> aAllocator = scratchAllocator(myMeshData->NbNodes());
+ 
+   IMeshData::MapOfIntegerInteger aLoopEdges(10, aAllocator);
+   const int (&e)[3] = mySupTrian.myEdges;
+@@ -439,8 +445,7 @@ void BRepMesh_Delaun::compute(IMeshData::VectorOfInteger& theVertexIndexes)
+ 
+ void BRepMesh_Delaun::RemoveAuxElements()
+ {
+-  occ::handle<NCollection_IncAllocator> aAllocator =
+-    new NCollection_IncAllocator(IMeshData::MEMORY_BLOCK_SIZE_HUGE);
++  occ::handle<NCollection_IncAllocator> aAllocator = scratchAllocator(myMeshData->NbNodes());
+ 
+   IMeshData::MapOfIntegerInteger aLoopEdges(10, aAllocator);
+ 
+@@ -613,8 +618,7 @@ void BRepMesh_Delaun::createTriangles(const int                       theVertexI
+ void BRepMesh_Delaun::createTrianglesOnNewVertices(IMeshData::VectorOfInteger&  theVertexIndexes,
+                                                    const Message_ProgressRange& theRange)
+ {
+-  occ::handle<NCollection_IncAllocator> aAllocator =
+-    new NCollection_IncAllocator(IMeshData::MEMORY_BLOCK_SIZE_HUGE);
++  occ::handle<NCollection_IncAllocator> aAllocator = scratchAllocator(myMeshData->NbNodes());
+ 
+   double aTolU, aTolV;
+   myMeshData->Data()->GetTolerance(aTolU, aTolV);
+@@ -814,8 +818,7 @@ bool BRepMesh_Delaun::isBoundToFrontier(const int theRefNodeId, const int theRef
+ //=======================================================================
+ void BRepMesh_Delaun::cleanupMesh()
+ {
+-  occ::handle<NCollection_IncAllocator> aAllocator =
+-    new NCollection_IncAllocator(IMeshData::MEMORY_BLOCK_SIZE_HUGE);
++  occ::handle<NCollection_IncAllocator> aAllocator = scratchAllocator(myMeshData->NbNodes());
+ 
+   for (;;)
+   {
+@@ -945,8 +948,7 @@ void BRepMesh_Delaun::frontierAdjust()
+ {
+   Handle(IMeshData::MapOfInteger) aFrontier = Frontier();
+ 
+-  occ::handle<NCollection_IncAllocator> aAllocator =
+-    new NCollection_IncAllocator(IMeshData::MEMORY_BLOCK_SIZE_HUGE);
++  occ::handle<NCollection_IncAllocator> aAllocator = scratchAllocator(myMeshData->NbNodes());
+ 
+   IMeshData::VectorOfInteger      aFailedFrontiers(256, aAllocator);
+   IMeshData::MapOfIntegerInteger  aLoopEdges(10, aAllocator);
+@@ -1410,8 +1412,7 @@ void BRepMesh_Delaun::cleanupPolygon(const IMeshData::SequenceOfInteger& thePoly
+     return;
+   }
+ 
+-  occ::handle<NCollection_IncAllocator> aAllocator =
+-    new NCollection_IncAllocator(IMeshData::MEMORY_BLOCK_SIZE_HUGE);
++  occ::handle<NCollection_IncAllocator> aAllocator = scratchAllocator(myMeshData->NbNodes());
+ 
+   IMeshData::MapOfIntegerInteger aLoopEdges(10, aAllocator);
+   IMeshData::MapOfInteger        anIgnoredEdges;

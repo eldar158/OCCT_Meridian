@@ -1,0 +1,74 @@
+diff --git a/src/ModelingAlgorithms/TKTopAlgo/BRepClass3d/BRepClass3d_SolidExplorer.cxx b/src/ModelingAlgorithms/TKTopAlgo/BRepClass3d/BRepClass3d_SolidExplorer.cxx
+index c92cb6e48..c60f83e2a 100644
+--- a/src/ModelingAlgorithms/TKTopAlgo/BRepClass3d/BRepClass3d_SolidExplorer.cxx
++++ b/src/ModelingAlgorithms/TKTopAlgo/BRepClass3d/BRepClass3d_SolidExplorer.cxx
+@@ -917,36 +917,21 @@ void BRepClass3d_SolidExplorer::InitShape(const TopoDS_Shape& S)
+ 
+   myReject = true; //-- case of infinite solid (without any face)
+ 
+-  TopExp_Explorer Expl;
+-  for (Expl.Init(S, TopAbs_FACE); Expl.More(); Expl.Next())
++  for (TopExp_Explorer aFaceExplorer(S, TopAbs_FACE); aFaceExplorer.More(); aFaceExplorer.Next())
+   {
+-    const TopoDS_Face Face = TopoDS::Face(Expl.Current());
+-    void* ptr = (void*)(new IntCurvesFace_Intersector(Face, Precision::Confusion(), true, false));
+-    myMapOfInter.Bind(Face, ptr);
++    const TopoDS_Face& aFace = TopoDS::Face(aFaceExplorer.Current());
++    void* aPtr = new IntCurvesFace_Intersector(aFace, Precision::Confusion(), true, false);
++    myMapOfInter.Bind(aFace, aPtr);
+     myReject = false; //-- at least one face in the solid
+-  }
+-
+-#ifdef OCCT_DEBUG
+-  if (myReject)
+-  {
+-    std::cout << "\nWARNING : BRepClass3d_SolidExplorer.cxx  (Solid without face)" << std::endl;
+-  }
+-#endif
+ 
+-  // since the internal/external parts should be avoided in tree filler,
+-  // there is no need to add these parts in the EV map as well
+-  TopExp_Explorer aExpF(myShape, TopAbs_FACE);
+-  for (; aExpF.More(); aExpF.Next())
+-  {
+-    const TopoDS_Shape& aF = aExpF.Current();
+-    //
+-    TopAbs_Orientation anOrF = aF.Orientation();
++    // Internal and external parts do not participate in the edge/vertex tree.
++    const TopAbs_Orientation anOrF = aFace.Orientation();
+     if (anOrF == TopAbs_INTERNAL || anOrF == TopAbs_EXTERNAL)
+     {
+       continue;
+     }
+     //
+-    TopExp_Explorer aExpE(aF, TopAbs_EDGE);
++    TopExp_Explorer aExpE(aFace, TopAbs_EDGE);
+     for (; aExpE.More(); aExpE.Next())
+     {
+       const TopoDS_Shape& aE = aExpE.Current();
+@@ -957,7 +942,8 @@ void BRepClass3d_SolidExplorer::InitShape(const TopoDS_Shape& S)
+         continue;
+       }
+       //
+-      if (BRep_Tool::Degenerated(TopoDS::Edge(aE)))
++      // A shared edge at the same location already contributed its vertices.
++      if (myMapEV.Contains(aE) || BRep_Tool::Degenerated(TopoDS::Edge(aE)))
+       {
+         continue;
+       }
+@@ -965,7 +951,14 @@ void BRepClass3d_SolidExplorer::InitShape(const TopoDS_Shape& S)
+       TopExp::MapShapes(aE, myMapEV);
+     }
+   }
+-  //
++
++#ifdef OCCT_DEBUG
++  if (myReject)
++  {
++    std::cout << "\nWARNING : BRepClass3d_SolidExplorer.cxx  (Solid without face)" << std::endl;
++  }
++#endif
++
+   // Fill mapEV with vertices and edges from shape
+   NCollection_UBTreeFiller<int, Bnd_Box> aTreeFiller(myTree);
+   //

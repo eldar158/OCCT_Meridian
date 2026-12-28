@@ -1,0 +1,133 @@
+diff --git a/src/ModelingData/TKGeomBase/Extrema/Extrema_GGenExtCC.hxx b/src/ModelingData/TKGeomBase/Extrema/Extrema_GGenExtCC.hxx
+index ca91fdd57..276764ab6 100644
+--- a/src/ModelingData/TKGeomBase/Extrema/Extrema_GGenExtCC.hxx
++++ b/src/ModelingData/TKGeomBase/Extrema/Extrema_GGenExtCC.hxx
+@@ -18,9 +18,15 @@
+ #define _Extrema_GGenExtCC_HeaderFile
+ 
+ #include <algorithm>
++#include <array>
++#include <cmath>
++#include <type_traits>
+ 
+ #include <Extrema_GlobOptFuncCC.hxx>
+ #include <GCPnts_AbscissaPoint.hxx>
++#include <gp_Pnt.hxx>
++#include <gp_Vec.hxx>
++#include <gp_Vec2d.hxx>
+ #include <math_GlobOptMin.hxx>
+ #include <math_Vector.hxx>
+ #include <NCollection_CellFilter.hxx>
+@@ -261,6 +267,70 @@ double Extrema_GGenExtCC_ProjPOnC(const ThePointType& theP, TheExtPCType& thePro
+   }
+   return aDist;
+ }
++
++template <typename TheCurve>
++bool Extrema_GGenExtCC_HasFiniteRange(const TheCurve& theCurve)
++{
++  const double aFirst = theCurve.FirstParameter();
++  const double aLast  = theCurve.LastParameter();
++  return std::isfinite(aFirst) && std::isfinite(aLast) && !Precision::IsInfinite(aFirst)
++         && !Precision::IsInfinite(aLast) && aFirst <= aLast;
++}
++
++template <typename ThePoint, typename TheCurve1, typename TheCurve2>
++double Extrema_GGenExtCC_MaxGradientSquared(const TheCurve1& theCurve1, const TheCurve2& theCurve2)
++{
++  constexpr bool is3d = std::is_same_v<ThePoint, gp_Pnt>;
++  using Vector = std::conditional_t<is3d, gp_Vec, gp_Vec2d>;
++  struct Sample
++  {
++    ThePoint Point;
++    Vector   Tangent;
++  };
++
++  constexpr int aSampleCount = 21;
++  std::array<Sample, aSampleCount> aSamples1, aSamples2;
++  const auto aSampleCurve = [](const auto& theCurve, auto& theSamples) {
++    const int    aSize      = static_cast<int>(theSamples.size());
++    double       aParameter = theCurve.FirstParameter();
++    const double aLast      = theCurve.LastParameter();
++    const double aStep      = (aLast - aParameter) / (aSize - 1);
++    int          aCount     = 0;
++    for (; aCount < aSize && aParameter <= aLast; ++aCount, aParameter += aStep)
++    {
++      theCurve.D1(aParameter, theSamples[aCount].Point, theSamples[aCount].Tangent);
++    }
++    return aCount;
++  };
++
++  const int aCount1 = aSampleCurve(theCurve1, aSamples1);
++  const int aCount2 = aSampleCurve(theCurve2, aSamples2);
++  double aMaxGradient = 0.0;
++  for (int i = 0; i < aCount1; ++i)
++  {
++    const Sample& aFirst = aSamples1[i];
++    for (int j = 0; j < aCount2; ++j)
++    {
++      const Sample& aSecond = aSamples2[j];
++      const double aDX = aSecond.Point.X() - aFirst.Point.X();
++      const double aDY = aSecond.Point.Y() - aFirst.Point.Y();
++      double aG1 = -aDX * aFirst.Tangent.X() - aDY * aFirst.Tangent.Y();
++      double aG2 = aDX * aSecond.Tangent.X() + aDY * aSecond.Tangent.Y();
++      if constexpr (is3d)
++      {
++        const double aDZ = aSecond.Point.Z() - aFirst.Point.Z();
++        aG1 = aG1 - aDZ * aFirst.Tangent.Z();
++        aG2 = aG2 + aDZ * aSecond.Tangent.Z();
++      }
++      // Match Extrema_GlobOptFuncCCC2::Gradient, including the order of
++      // arithmetic, so the global solver receives the same Lipschitz bound.
++      aG1 *= 2.0;
++      aG2 *= 2.0;
++      aMaxGradient = std::max(aMaxGradient, aG1 * aG1 + aG2 * aG2);
++    }
++  }
++  return aMaxGradient;
++}
+ } // namespace
+ 
+ //=================================================================================================
+@@ -581,21 +651,28 @@ void Extrema_GGenExtCC<TheCurve1,
+   Extrema_GlobOptFuncCCC2 aFunc(C1, C2);
+   if (aLC < aMaxLC || aMaxDer > aMaxLC)
+   {
+-    math_Vector aT(1, 2), aG(1, 2);
+-    double      aF, aMaxG = 0.;
+-    double      t1, t2, dt1, dt2;
+-    int         n1 = 21, n2 = 21, i1, i2;
+-    dt1 = (C1.LastParameter() - C1.FirstParameter()) / (n1 - 1);
+-    dt2 = (C2.LastParameter() - C2.FirstParameter()) / (n2 - 1);
+-    for (i1 = 1, t1 = C1.FirstParameter(); i1 <= n1; ++i1, t1 += dt1)
++    double aMaxG = 0.0;
++    if (Extrema_GGenExtCC_HasFiniteRange(C1) && Extrema_GGenExtCC_HasFiniteRange(C2))
+     {
+-      aT(1) = t1;
+-      for (i2 = 1, t2 = C2.FirstParameter(); i2 <= n2; ++i2, t2 += dt2)
++      aMaxG = Extrema_GGenExtCC_MaxGradientSquared<ThePoint>(C1, C2);
++    }
++    else
++    {
++      math_Vector aT(1, 2), aG(1, 2);
++      double      aF;
++      const double dt1 = (C1.LastParameter() - C1.FirstParameter()) / 20.0;
++      const double dt2 = (C2.LastParameter() - C2.FirstParameter()) / 20.0;
++      double t1 = C1.FirstParameter();
++      for (int i1 = 0; i1 < 21; ++i1, t1 += dt1)
+       {
+-        aT(2) = t2;
+-        aFunc.Values(aT, aF, aG);
+-        double aMod = aG(1) * aG(1) + aG(2) * aG(2);
+-        aMaxG       = std::max(aMaxG, aMod);
++        aT(1) = t1;
++        double t2 = C2.FirstParameter();
++        for (int i2 = 0; i2 < 21; ++i2, t2 += dt2)
++        {
++          aT(2) = t2;
++          aFunc.Values(aT, aF, aG);
++          aMaxG = std::max(aMaxG, aG(1) * aG(1) + aG(2) * aG(2));
++        }
+       }
+     }
+     aMaxG = std::sqrt(aMaxG);

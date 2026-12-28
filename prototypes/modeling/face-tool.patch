@@ -1,0 +1,97 @@
+diff --git a/src/ModelingAlgorithms/TKTopAlgo/BRepTopAdaptor/BRepTopAdaptor_TopolTool.cxx b/src/ModelingAlgorithms/TKTopAlgo/BRepTopAdaptor/BRepTopAdaptor_TopolTool.cxx
+index 548751d5e..d1b292a38 100644
+--- a/src/ModelingAlgorithms/TKTopAlgo/BRepTopAdaptor/BRepTopAdaptor_TopolTool.cxx
++++ b/src/ModelingAlgorithms/TKTopAlgo/BRepTopAdaptor/BRepTopAdaptor_TopolTool.cxx
+@@ -61,6 +61,16 @@ BRepTopAdaptor_TopolTool::BRepTopAdaptor_TopolTool(const occ::handle<Adaptor3d_S
+ 
+ //=================================================================================================
+ 
++BRepTopAdaptor_TopolTool::BRepTopAdaptor_TopolTool(
++  const occ::handle<Adaptor3d_Surface>& theSurface,
++  bool                                 thePrepareBoundaryCurves)
++    : myFClass2d(nullptr)
++{
++  initializeSurface(theSurface, thePrepareBoundaryCurves);
++}
++
++//=================================================================================================
++
+ void BRepTopAdaptor_TopolTool::Initialize()
+ {
+   throw Standard_NotImplemented("BRepTopAdaptor_TopolTool::Initialize()");
+@@ -69,6 +79,14 @@ void BRepTopAdaptor_TopolTool::Initialize()
+ //=================================================================================================
+ 
+ void BRepTopAdaptor_TopolTool::Initialize(const occ::handle<Adaptor3d_Surface>& S)
++{
++  initializeSurface(S, true);
++}
++
++//=================================================================================================
++
++void BRepTopAdaptor_TopolTool::initializeSurface(const occ::handle<Adaptor3d_Surface>& S,
++                                                bool thePrepareBoundaryCurves)
+ {
+   occ::handle<BRepAdaptor_Surface> brhs = occ::down_cast<BRepAdaptor_Surface>(S);
+   if (brhs.IsNull())
+@@ -83,12 +101,15 @@ void BRepTopAdaptor_TopolTool::Initialize(const occ::handle<Adaptor3d_Surface>&
+   myNbSamplesU = -1;
+   myS          = S;
+   myCurves.Clear();
+-  TopExp_Explorer ex(myFace, TopAbs_EDGE);
+-  for (; ex.More(); ex.Next())
++  if (thePrepareBoundaryCurves)
+   {
+-    occ::handle<BRepAdaptor_Curve2d> aCurve =
+-      new BRepAdaptor_Curve2d(BRepAdaptor_Curve2d(TopoDS::Edge(ex.Current()), myFace));
+-    myCurves.Append(aCurve);
++    TopExp_Explorer ex(myFace, TopAbs_EDGE);
++    for (; ex.More(); ex.Next())
++    {
++      occ::handle<BRepAdaptor_Curve2d> aCurve =
++        new BRepAdaptor_Curve2d(TopoDS::Edge(ex.Current()), myFace);
++      myCurves.Append(aCurve);
++    }
+   }
+   myCIterator = NCollection_List<occ::handle<Standard_Transient>>::Iterator();
+ }
+diff --git a/src/ModelingAlgorithms/TKTopAlgo/BRepTopAdaptor/BRepTopAdaptor_TopolTool.hxx b/src/ModelingAlgorithms/TKTopAlgo/BRepTopAdaptor/BRepTopAdaptor_TopolTool.hxx
+index 04a8cf1a9..d62da869e 100644
+--- a/src/ModelingAlgorithms/TKTopAlgo/BRepTopAdaptor/BRepTopAdaptor_TopolTool.hxx
++++ b/src/ModelingAlgorithms/TKTopAlgo/BRepTopAdaptor/BRepTopAdaptor_TopolTool.hxx
+@@ -122,6 +122,13 @@ public:
+   DEFINE_STANDARD_RTTIEXT(BRepTopAdaptor_TopolTool, Adaptor3d_TopolTool)
+ 
+ private:
++  friend class IntCurvesFace_Intersector;
++
++  BRepTopAdaptor_TopolTool(const occ::handle<Adaptor3d_Surface>& theSurface,
++                           bool                                 thePrepareBoundaryCurves);
++  void initializeSurface(const occ::handle<Adaptor3d_Surface>& theSurface,
++                         bool                                 thePrepareBoundaryCurves);
++
+   TopExp_Explorer                                             myVIterator;
+   TopoDS_Face                                                 myFace;
+   void*                                                       myFClass2d;
+diff --git a/src/ModelingAlgorithms/TKTopAlgo/IntCurvesFace/IntCurvesFace_Intersector.cxx b/src/ModelingAlgorithms/TKTopAlgo/IntCurvesFace/IntCurvesFace_Intersector.cxx
+index d1176bf2c..bb112854e 100644
+--- a/src/ModelingAlgorithms/TKTopAlgo/IntCurvesFace/IntCurvesFace_Intersector.cxx
++++ b/src/ModelingAlgorithms/TKTopAlgo/IntCurvesFace/IntCurvesFace_Intersector.cxx
+@@ -136,7 +136,7 @@ IntCurvesFace_Intersector::IntCurvesFace_Intersector(const TopoDS_Face& Face,
+   face = Face;
+   surface.Initialize(Face, aRestr);
+   Hsurface    = new BRepAdaptor_Surface(surface);
+-  myTopolTool = new BRepTopAdaptor_TopolTool(Hsurface);
++  myTopolTool = new BRepTopAdaptor_TopolTool(Hsurface, false);
+ 
+   GeomAbs_SurfaceType SurfaceType = Adaptor3d_HSurfaceTool::GetType(Hsurface);
+   if ((SurfaceType != GeomAbs_Plane) && (SurfaceType != GeomAbs_Cylinder)
+@@ -259,7 +259,7 @@ void IntCurvesFace_Intersector::InternalCall(const IntCurveSurface_HInter& HICS,
+       {
+         if (anAdditionalTool.IsNull())
+         {
+-          anAdditionalTool = new BRepTopAdaptor_TopolTool(Hsurface);
++          anAdditionalTool = new BRepTopAdaptor_TopolTool(Hsurface, false);
+         }
+         currentstate = anAdditionalTool->Classify(Puv, maxtol2d);
+         if (currentstate == TopAbs_ON)

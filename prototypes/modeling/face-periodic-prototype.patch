@@ -1,0 +1,183 @@
+diff --git a/src/ModelingAlgorithms/TKBO/IntTools/IntTools_FClass2d.cxx b/src/ModelingAlgorithms/TKBO/IntTools/IntTools_FClass2d.cxx
+index 8ec8f6f6b..9ecdc58d1 100644
+--- a/src/ModelingAlgorithms/TKBO/IntTools/IntTools_FClass2d.cxx
++++ b/src/ModelingAlgorithms/TKBO/IntTools/IntTools_FClass2d.cxx
+@@ -30,6 +30,8 @@
+ #include <gp_Pnt.hxx>
+ #include <gp_Pnt2d.hxx>
+ #include <IntTools_FClass2d.hxx>
++
++#include <optional>
+ #include <Precision.hxx>
+ #include <NCollection_Array1.hxx>
+ #include <NCollection_Sequence.hxx>
+@@ -585,12 +587,11 @@ TopAbs_State IntTools_FClass2d::Perform(const gp_Pnt2d& _Puv, const bool Recadre
+   double       vv      = v;
+   TopAbs_State aStatus = TopAbs_UNKNOWN;
+ 
+-  const BRepAdaptor_Surface surf(Face, false);
+-
+-  const bool   IsUPer  = surf.IsUPeriodic();
+-  const bool   IsVPer  = surf.IsVPeriodic();
+-  const double uperiod = IsUPer ? surf.UPeriod() : 0.0;
+-  const double vperiod = IsVPer ? surf.VPeriod() : 0.0;
++  std::optional<BRepAdaptor_Surface> aSurface;
++  bool                              IsUPer  = false;
++  bool                              IsVPer  = false;
++  double                            uperiod = 0.0;
++  double                            vperiod = 0.0;
+ 
+   bool urecadre, vrecadre, bUseClassifier;
+   int  dedans = 1;
+@@ -598,20 +599,6 @@ TopAbs_State IntTools_FClass2d::Perform(const gp_Pnt2d& _Puv, const bool Recadre
+   urecadre = false;
+   vrecadre = false;
+   //
+-  if (RecadreOnPeriodic)
+-  {
+-    double du, dv;
+-    if (IsUPer)
+-    {
+-      GeomInt::AdjustPeriodic(uu, Umin, Umax, uperiod, uu, du);
+-    } // if (IsUPer) {
+-    //
+-    if (IsVPer)
+-    {
+-      GeomInt::AdjustPeriodic(vv, Vmin, Vmax, vperiod, vv, dv);
+-    } // if (IsVPer) {
+-  }
+-  //
+   for (;;)
+   {
+     dedans = 1;
+@@ -660,12 +647,16 @@ TopAbs_State IntTools_FClass2d::Perform(const gp_Pnt2d& _Puv, const bool Recadre
+     // compute state of the point using face classifier
+     if (bUseClassifier)
+     {
++      if (!aSurface)
++      {
++        aSurface.emplace(Face, false);
++      }
+       // compute tolerance to use in face classifier
+       double aURes, aVRes, aFCTol;
+       bool   bUIn, bVIn;
+       //
+-      aURes = surf.UResolution(Toluv);
+-      aVRes = surf.VResolution(Toluv);
++      aURes = aSurface->UResolution(Toluv);
++      aVRes = aSurface->VResolution(Toluv);
+       //
+       bUIn = (u >= Umin) && (u <= Umax);
+       bVIn = (v >= Vmin) && (v <= Vmax);
+@@ -690,18 +681,36 @@ TopAbs_State IntTools_FClass2d::Perform(const gp_Pnt2d& _Puv, const bool Recadre
+       aStatus = aClassifier.State();
+     }
+ 
+-    if (!RecadreOnPeriodic || (!IsUPer && !IsVPer))
+-    {
+-      return aStatus;
+-    }
+-
+-    if (aStatus == TopAbs_IN || aStatus == TopAbs_ON)
++    if (!RecadreOnPeriodic || aStatus == TopAbs_IN || aStatus == TopAbs_ON)
+     {
+       return aStatus;
+     }
+ 
+     if (!urecadre)
+     {
++      // The first classification uses the original point. Prepare shifted
++      // parameters only when another test on a periodic surface is needed.
++      if (!aSurface)
++      {
++        aSurface.emplace(Face, false);
++      }
++      IsUPer = aSurface->IsUPeriodic();
++      IsVPer = aSurface->IsVPeriodic();
++      if (!IsUPer && !IsVPer)
++      {
++        return aStatus;
++      }
++      double aShift;
++      if (IsUPer)
++      {
++        uperiod = aSurface->UPeriod();
++        GeomInt::AdjustPeriodic(uu, Umin, Umax, uperiod, uu, aShift);
++      }
++      if (IsVPer)
++      {
++        vperiod = aSurface->VPeriod();
++        GeomInt::AdjustPeriodic(vv, Vmin, Vmax, vperiod, vv, aShift);
++      }
+       u        = uu;
+       urecadre = true;
+     }
+@@ -755,29 +764,12 @@ TopAbs_State IntTools_FClass2d::TestOnRestriction(const gp_Pnt2d& _Puv,
+   double v  = _Puv.Y();
+   double uu = u, vv = v;
+ 
+-  const BRepAdaptor_Surface surf(Face, false);
+-  const bool                IsUPer   = surf.IsUPeriodic();
+-  const bool                IsVPer   = surf.IsVPeriodic();
+-  const double              uperiod  = IsUPer ? surf.UPeriod() : 0.0;
+-  const double              vperiod  = IsVPer ? surf.VPeriod() : 0.0;
++  bool         IsUPer   = false, IsVPer = false;
++  double       uperiod  = 0.0, vperiod = 0.0;
+   TopAbs_State aStatus  = TopAbs_UNKNOWN;
+   bool         urecadre = false, vrecadre = false;
+   int          dedans = 1;
+ 
+-  if (RecadreOnPeriodic)
+-  {
+-    double du, dv;
+-    if (IsUPer)
+-    {
+-      GeomInt::AdjustPeriodic(uu, Umin, Umax, uperiod, uu, du);
+-    } // if (IsUPer) {
+-    //
+-    if (IsVPer)
+-    {
+-      GeomInt::AdjustPeriodic(vv, Vmin, Vmax, vperiod, vv, dv);
+-    } // if (IsVPer) {
+-  }
+-  //
+   for (;;)
+   {
+     dedans = 1;
+@@ -836,17 +828,31 @@ TopAbs_State IntTools_FClass2d::TestOnRestriction(const gp_Pnt2d& _Puv,
+       aStatus = aClassifier.State();
+     }
+ 
+-    if (!RecadreOnPeriodic || (!IsUPer && !IsVPer))
+-    {
+-      return aStatus;
+-    }
+-    if (aStatus == TopAbs_IN || aStatus == TopAbs_ON)
++    if (!RecadreOnPeriodic || aStatus == TopAbs_IN || aStatus == TopAbs_ON)
+     {
+       return aStatus;
+     }
+ 
+     if (!urecadre)
+     {
++      const BRepAdaptor_Surface aSurface(Face, false);
++      IsUPer = aSurface.IsUPeriodic();
++      IsVPer = aSurface.IsVPeriodic();
++      if (!IsUPer && !IsVPer)
++      {
++        return aStatus;
++      }
++      double aShift;
++      if (IsUPer)
++      {
++        uperiod = aSurface.UPeriod();
++        GeomInt::AdjustPeriodic(uu, Umin, Umax, uperiod, uu, aShift);
++      }
++      if (IsVPer)
++      {
++        vperiod = aSurface.VPeriod();
++        GeomInt::AdjustPeriodic(vv, Vmin, Vmax, vperiod, vv, aShift);
++      }
+       u        = uu;
+       urecadre = true;
+     }

@@ -1,0 +1,23 @@
+diff --git a/src/ModelingAlgorithms/TKShHealing/ShapeFix/ShapeFix_Shell.cxx b/src/ModelingAlgorithms/TKShHealing/ShapeFix/ShapeFix_Shell.cxx
+index 0a97fb36c..8d208599c 100644
+--- a/src/ModelingAlgorithms/TKShHealing/ShapeFix/ShapeFix_Shell.cxx
++++ b/src/ModelingAlgorithms/TKShHealing/ShapeFix/ShapeFix_Shell.cxx
+@@ -407,15 +407,15 @@ static bool GetShells(
+ 
+   NCollection_Sequence<TopoDS_Shape> aProcessingFaces = std::move(aConnectedGroups.First());
+ 
+-  TempProcessedEdges aTempProcessedEdges(static_cast<int>(aNumberOfEdges));
+   for (; aFaceIdx <= aProcessingFaces.Length(); aFaceIdx++)
+   {
+-    aTempProcessedEdges.Clear();
+-
+     int         aBadOrientationCount = 0, aGoodOrientationCount = 0;
+     TopoDS_Face F1 = TopoDS::Face(aProcessingFaces.Value(aFaceIdx));
+     // Get edges of the face
+     const NCollection_Array1<TopoDS_Edge>& aFaceEdgesArray = aFaceEdges.FindFromKey(F1);
++    // These edges belong to just this face. Traversing shell-sized hash
++    // tables for every face makes orientation repair quadratic on large shells.
++    TempProcessedEdges aTempProcessedEdges(aFaceEdgesArray.Length());
+ 
+     for (int anEdgeInd = aFaceEdgesArray.Lower(); anEdgeInd <= aFaceEdgesArray.Upper(); ++anEdgeInd)
+     {

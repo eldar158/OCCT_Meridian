@@ -1,0 +1,10 @@
+diff --git a/src/ModelingAlgorithms/TKFillet/EXTERNLIB.cmake b/src/ModelingAlgorithms/TKFillet/EXTERNLIB.cmake
+index 91e63cdb5..258ba44d8 100644
+--- a/src/ModelingAlgorithms/TKFillet/EXTERNLIB.cmake
++++ b/src/ModelingAlgorithms/TKFillet/EXTERNLIB.cmake
+@@ -11,4 +11,5 @@ set(OCCT_TKFillet_EXTERNAL_LIBS
+   TKBool
+   TKShHealing
+   TKBO
++  TKPrim
+ )

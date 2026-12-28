@@ -1,0 +1,83 @@
+diff --git a/src/ModelingData/TKBRep/BRepTools/BRepTools_Quilt.cxx b/src/ModelingData/TKBRep/BRepTools/BRepTools_Quilt.cxx
+index c6a0f3d89..3481049ed 100644
+--- a/src/ModelingData/TKBRep/BRepTools/BRepTools_Quilt.cxx
++++ b/src/ModelingData/TKBRep/BRepTools/BRepTools_Quilt.cxx
+@@ -390,6 +390,9 @@ TopoDS_Shape BRepTools_Quilt::Shells() const
+   BRep_Builder                                                             B;
+   TopoDS_Compound                                                          result;
+ 
++  using FreeEdges = NCollection_Map<TopoDS_Shape, TopTools_ShapeMapHasher>;
++  NCollection_DataMap<TopoDS_Shape, FreeEdges, TopTools_ShapeMapHasher> aShellFreeEdges;
++
+   B.MakeCompound(result);
+ 
+   NCollection_Map<TopoDS_Shape, TopTools_ShapeMapHasher> MapOtherShape; // gka
+@@ -438,6 +441,7 @@ TopoDS_Shape BRepTools_Quilt::Shells() const
+       {
+         // Create a new shell, closed. Add it to the result.
+         B.MakeShell(SH);
++        aShellFreeEdges.Bind(SH, FreeEdges());
+         SH.Closed(true);
+         B.Add(result, SH);
+         MF.Bind(Shape, SH.Oriented(Shape.Orientation()));
+@@ -491,35 +495,17 @@ TopoDS_Shape BRepTools_Quilt::Shells() const
+               TopoDS_Shape arefShapeFo = SH.Oriented(TopAbs_FORWARD);
+               B.Add(arefShapeFo, Fo.Oriented(NewOFo));
+             }
+-            // Rebind the free edges of the old shell to the new shell
+-            // gka BUG 6491
+-            TopExp_Explorer aexp(SH, TopAbs_EDGE);
+-            for (; aexp.More(); aexp.Next())
++            // Move only the edges that still have an entry in the free-edge
++            // map. Every other edge of the old shell is already internal.
++            FreeEdges& aNewFreeEdges = aShellFreeEdges.ChangeFind(SH);
++            for (const TopoDS_Shape& anEdge : aShellFreeEdges.Find(oldShell))
+             {
+-              // for (NCollection_DataMap<TopoDS_Shape, TopoDS_Shape,
+-              // TopTools_ShapeMapHasher>::Iterator itm(M);
+-              //		 itm.More(); ) {
+-              if (!M.IsBound(aexp.Current()))
+-              {
+-                continue;
+-              }
+-              const TopoDS_Shape& ae = aexp.Current();
+-              TopoDS_Shape        as = M.Find(ae);
+-              if (as.IsSame(oldShell))
+-              {
+-                // update the orientation of free edges in SH.
+-                if (Rev)
+-                {
+-                  NewO = TopAbs::Reverse(as.Orientation());
+-                }
+-                else
+-                {
+-                  NewO = as.Orientation();
+-                }
+-
+-                M.Bind(ae, SH.Oriented(NewO));
+-              }
++              TopoDS_Shape& aBinding = M.ChangeFind(anEdge);
++              const TopAbs_Orientation anOri = aBinding.Orientation();
++              aBinding = SH.Oriented(Rev ? TopAbs::Reverse(anOri) : anOri);
++              aNewFreeEdges.Add(anEdge);
+             }
++            aShellFreeEdges.UnBind(oldShell);
+             // remove the old shell from the result
+             B.Remove(result, oldShell.Oriented(TopAbs_FORWARD));
+           }
+@@ -537,6 +523,7 @@ TopoDS_Shape BRepTools_Quilt::Shells() const
+ 
+           // remove the edge from M (no more a free edge)
+           M.UnBind(E);
++          aShellFreeEdges.ChangeFind(SH).Remove(E);
+         }
+         else
+         {
+@@ -548,6 +535,7 @@ TopoDS_Shape BRepTools_Quilt::Shells() const
+           if (!E.IsNull())
+           {
+             M.Bind(E, SH.Oriented(NewO));
++            aShellFreeEdges.ChangeFind(SH).Add(E);
+           }
+           else
+           {

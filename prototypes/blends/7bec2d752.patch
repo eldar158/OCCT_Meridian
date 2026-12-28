@@ -1,0 +1,316 @@
+diff --git a/src/ModelingAlgorithms/TKFillet/ChFiKPart/ChFiKPart_ComputeData_ChAsymPlnCon.cxx b/src/ModelingAlgorithms/TKFillet/ChFiKPart/ChFiKPart_ComputeData_ChAsymPlnCon.cxx
+index 37c7ec768..1b8b94450 100644
+--- a/src/ModelingAlgorithms/TKFillet/ChFiKPart/ChFiKPart_ComputeData_ChAsymPlnCon.cxx
++++ b/src/ModelingAlgorithms/TKFillet/ChFiKPart/ChFiKPart_ComputeData_ChAsymPlnCon.cxx
+@@ -411,18 +411,7 @@ bool ChFiKPart_MakeChAsym(TopOpeBRepDS_DataStructure&         DStr,
+     {
+       u = 0.;
+     }
+-    if (u >= fu - tol && u < fu)
+-    {
+-      u = fu;
+-    }
+-    if (u <= lu + tol && u > lu)
+-    {
+-      u = lu;
+-    }
+-    if (u < fu || u > lu)
+-    {
+-      u = ElCLib::InPeriod(u, fu, fu + 2 * M_PI);
+-    }
++    u = ChFiKPart_InPeriod(u, fu, lu, 2 * M_PI, tol, true);
+     ElSLib::D1(u, v, Con, Pt, deru, derv);
+     gp_Pnt2d p2dCon(u, v);
+     gp_Dir2d d2dCon;
+@@ -644,18 +633,7 @@ bool ChFiKPart_MakeChAsym(TopOpeBRepDS_DataStructure&         DStr,
+     {
+       u = 0.;
+     }
+-    if (u >= fu - tol && u < fu)
+-    {
+-      u = fu;
+-    }
+-    if (u <= lu + tol && u > lu)
+-    {
+-      u = lu;
+-    }
+-    if (u < fu || u > lu)
+-    {
+-      u = ElCLib::InPeriod(u, fu, fu + 2 * M_PI);
+-    }
++    u = ChFiKPart_InPeriod(u, fu, lu, 2 * M_PI, tol, true);
+     ElSLib::D1(u, v, Con, Pt, deru, derv);
+     gp_Pnt2d p2dCon(u, v);
+     gp_Dir2d d2dCon;
+diff --git a/src/ModelingAlgorithms/TKFillet/ChFiKPart/ChFiKPart_ComputeData_ChAsymPlnCyl.cxx b/src/ModelingAlgorithms/TKFillet/ChFiKPart/ChFiKPart_ComputeData_ChAsymPlnCyl.cxx
+index 592140c1b..d53deb379 100644
+--- a/src/ModelingAlgorithms/TKFillet/ChFiKPart/ChFiKPart_ComputeData_ChAsymPlnCyl.cxx
++++ b/src/ModelingAlgorithms/TKFillet/ChFiKPart/ChFiKPart_ComputeData_ChAsymPlnCyl.cxx
+@@ -316,18 +316,7 @@ bool ChFiKPart_MakeChAsym(TopOpeBRepDS_DataStructure&         DStr,
+   {
+     careaboutsens = true;
+   }
+-  if (u >= fu - tol && u < fu)
+-  {
+-    u = fu;
+-  }
+-  if (u <= lu + tol && u > lu)
+-  {
+-    u = lu;
+-  }
+-  if (u < fu || u > lu)
+-  {
+-    u = ChFiKPart_InPeriod(u, fu, fu + 2 * M_PI, tol);
+-  }
++  u = ChFiKPart_InPeriod(u, fu, lu, 2 * M_PI, tol, true);
+ 
+   ElSLib::D1(u, v, Cyl, Pt, deru, derv);
+   gp_Dir   norcyl = deru.Crossed(derv);
+@@ -386,17 +375,17 @@ bool ChFiKPart_MakeChAsym(TopOpeBRepDS_DataStructure&         DStr,
+                           const occ::handle<ChFiDS_SurfData>& Data,
+                           const gp_Pln&                       Pln,
+                           const gp_Cylinder&                  Cyl,
+-                          const double /*fu*/,
+-                          const double /*lu*/,
+-                          const TopAbs_Orientation Or1,
+-                          const TopAbs_Orientation Or2,
+-                          const double             Dis,
+-                          const double             Angle,
+-                          const gp_Lin&            Spine,
+-                          const double             First,
+-                          const TopAbs_Orientation Ofpl,
+-                          const bool               plandab,
+-                          const bool               DisOnP)
++                          const double                        fu,
++                          const double                        lu,
++                          const TopAbs_Orientation            Or1,
++                          const TopAbs_Orientation            Or2,
++                          const double                        Dis,
++                          const double                        Angle,
++                          const gp_Lin&                       Spine,
++                          const double                        First,
++                          const TopAbs_Orientation            Ofpl,
++                          const bool                          plandab,
++                          const bool                          DisOnP)
+ {
+   // calculation of the fillet plane.
+   // or1 and or2 permit to determine in which of four sides created by
+@@ -504,6 +493,7 @@ bool ChFiKPart_MakeChAsym(TopOpeBRepDS_DataStructure&         DStr,
+   double UOnCyl, VOnCyl, UOnPln, VOnPln;
+   gp_Vec DUOnCyl, DVOnCyl;
+   ElSLib::Parameters(Cyl, POnCyl, UOnCyl, VOnCyl);
++  UOnCyl = ChFiKPart_InPeriod(UOnCyl, fu, lu, 2 * M_PI, Precision::Confusion());
+   ElSLib::CylinderD1(UOnCyl, VOnCyl, AxCyl, Cyl.Radius(), POnCyl, DUOnCyl, DVOnCyl);
+ 
+   // Construction of the point on the plane
+diff --git a/src/ModelingAlgorithms/TKFillet/ChFiKPart/ChFiKPart_ComputeData_ChPlnCon.cxx b/src/ModelingAlgorithms/TKFillet/ChFiKPart/ChFiKPart_ComputeData_ChPlnCon.cxx
+index d6eeb16f6..c600ab7a7 100644
+--- a/src/ModelingAlgorithms/TKFillet/ChFiKPart/ChFiKPart_ComputeData_ChPlnCon.cxx
++++ b/src/ModelingAlgorithms/TKFillet/ChFiKPart/ChFiKPart_ComputeData_ChPlnCon.cxx
+@@ -378,9 +378,7 @@ bool ChFiKPart_MakeChamfer(TopOpeBRepDS_DataStructure&         DStr,
+   ElSLib::Parameters(Con,Pt ,u,v);
+   double tol = Precision::PConfusion();
+   if(u >= 2*M_PI - tol && u <= 2*M_PI) u = 0.;
+-  if(u >= fu - tol && u < fu) u = fu;
+-  if(u <= lu + tol && u > lu) u = lu;
+-  if(u < fu || u > lu) u = ElCLib::InPeriod(u,fu,fu + 2*M_PI);
++  u = ChFiKPart_InPeriod(u, fu, lu, 2 * M_PI, tol, true);
+   ElSLib::D1(u,v,Con,Pt,deru,derv);
+   gp_Pnt2d p2dCon(u,v);
+   gp_Dir2d d2dCon;
+diff --git a/src/ModelingAlgorithms/TKFillet/ChFiKPart/ChFiKPart_ComputeData_ChPlnCyl.cxx b/src/ModelingAlgorithms/TKFillet/ChFiKPart/ChFiKPart_ComputeData_ChPlnCyl.cxx
+index bade0edf5..63001ebd6 100644
+--- a/src/ModelingAlgorithms/TKFillet/ChFiKPart/ChFiKPart_ComputeData_ChPlnCyl.cxx
++++ b/src/ModelingAlgorithms/TKFillet/ChFiKPart/ChFiKPart_ComputeData_ChPlnCyl.cxx
+@@ -312,18 +312,7 @@ bool ChFiKPart_MakeChamfer(TopOpeBRepDS_DataStructure&         DStr,
+   {
+     careaboutsens = true;
+   }
+-  if (u >= fu - tol && u < fu)
+-  {
+-    u = fu;
+-  }
+-  if (u <= lu + tol && u > lu)
+-  {
+-    u = lu;
+-  }
+-  if (u < fu || u > lu)
+-  {
+-    u = ChFiKPart_InPeriod(u, fu, fu + 2 * M_PI, tol);
+-  }
++  u = ChFiKPart_InPeriod(u, fu, lu, 2 * M_PI, tol, true);
+ 
+   ElSLib::D1(u, v, Cyl, Pt, deru, derv);
+   gp_Dir   norcyl = deru.Crossed(derv);
+@@ -383,16 +372,16 @@ bool ChFiKPart_MakeChamfer(TopOpeBRepDS_DataStructure&         DStr,
+                            const ChFiDS_ChamfMode              theMode,
+                            const gp_Pln&                       Pln,
+                            const gp_Cylinder&                  Cyl,
+-                           const double /*fu*/,
+-                           const double /*lu*/,
+-                           const TopAbs_Orientation Or1,
+-                           const TopAbs_Orientation Or2,
+-                           const double             dis1,
+-                           const double             dis2,
+-                           const gp_Lin&            Spine,
+-                           const double             First,
+-                           const TopAbs_Orientation Ofpl,
+-                           const bool               plandab)
++                           const double                        fu,
++                           const double                        lu,
++                           const TopAbs_Orientation            Or1,
++                           const TopAbs_Orientation            Or2,
++                           const double                        dis1,
++                           const double                        dis2,
++                           const gp_Lin&                       Spine,
++                           const double                        First,
++                           const TopAbs_Orientation            Ofpl,
++                           const bool                          plandab)
+ {
+   // calculation of the fillet plane.
+   // or1 and or2 permit to determine in which of four sides created by
+@@ -472,6 +461,7 @@ bool ChFiKPart_MakeChamfer(TopOpeBRepDS_DataStructure&         DStr,
+   // construction of chamfer
+   double UOnCyl, VOnCyl, UOnPln, VOnPln;
+   ElSLib::Parameters(Cyl, POnCyl, UOnCyl, VOnCyl);
++  UOnCyl = ChFiKPart_InPeriod(UOnCyl, fu, lu, 2 * M_PI, Precision::Confusion());
+   POnCyl = ElSLib::CylinderValue(UOnCyl, VOnCyl, AxCyl, Cyl.Radius());
+   ElSLib::Parameters(Pln, POnPln, UOnPln, VOnPln);
+   POnPln = ElSLib::PlaneValue(UOnPln, VOnPln, AxPln);
+diff --git a/src/ModelingAlgorithms/TKFillet/ChFiKPart/ChFiKPart_ComputeData_Fcts.cxx b/src/ModelingAlgorithms/TKFillet/ChFiKPart/ChFiKPart_ComputeData_Fcts.cxx
+index ed6453cfc..a2c0dbc0b 100644
+--- a/src/ModelingAlgorithms/TKFillet/ChFiKPart/ChFiKPart_ComputeData_Fcts.cxx
++++ b/src/ModelingAlgorithms/TKFillet/ChFiKPart/ChFiKPart_ComputeData_Fcts.cxx
+@@ -40,24 +40,36 @@
+ #include <GeomAdaptor_Curve.hxx>
+ #include <GeomAdaptor_Surface.hxx>
+ 
++#include <algorithm>
++#include <cmath>
++
+ //=================================================================================================
+ 
+-double ChFiKPart_InPeriod(const double U, const double UFirst, const double ULast, const double Eps)
++double ChFiKPart_InPeriod(double theU,
++                          double theFirst,
++                          double theLast,
++                          double thePeriod,
++                          double theTolerance,
++                          bool   theSnapToFace)
+ {
+-  double u = U, period = ULast - UFirst;
+-  while (Eps < (UFirst - u))
+-  {
+-    u += period;
+-  }
+-  while (Eps > (ULast - u))
++  // Corner fillets can pass their endpoints in decreasing parameter order.
++  if (theSnapToFace)
+   {
+-    u -= period;
++    if (theU >= theFirst - theTolerance)
++    {
++      theU = std::max(theU, theFirst);
++    }
++    if (theU <= theLast + theTolerance)
++    {
++      theU = std::min(theU, theLast);
++    }
+   }
+-  if (u < UFirst)
++  if (theU >= theFirst - theTolerance && theU <= theLast + theTolerance)
+   {
+-    u = UFirst;
++    return theU;
+   }
+-  return u;
++  const double aTurns = std::ceil((theFirst - theU) / thePeriod);
++  return std::fma(aTurns, thePeriod, theU);
+ }
+ 
+ //=======================================================================
+diff --git a/src/ModelingAlgorithms/TKFillet/ChFiKPart/ChFiKPart_ComputeData_Fcts.hxx b/src/ModelingAlgorithms/TKFillet/ChFiKPart/ChFiKPart_ComputeData_Fcts.hxx
+index 9b083dc8a..c88a6f952 100644
+--- a/src/ModelingAlgorithms/TKFillet/ChFiKPart/ChFiKPart_ComputeData_Fcts.hxx
++++ b/src/ModelingAlgorithms/TKFillet/ChFiKPart/ChFiKPart_ComputeData_Fcts.hxx
+@@ -22,10 +22,15 @@
+ #include <GeomAdaptor_Surface.hxx>
+ #include <TopOpeBRepDS_DataStructure.hxx>
+ 
+-double ChFiKPart_InPeriod(const double U,
+-                          const double UFirst,
+-                          const double ULast,
+-                          const double Eps);
++//! Keep a parameter near the face range or shift it by whole surface periods.
++//! theFirst and theLast are the face bounds, independent of the surface period.
++//! theSnapToFace snaps parameters near the face bounds before wrapping.
++double ChFiKPart_InPeriod(double theU,
++                          double theFirst,
++                          double theLast,
++                          double thePeriod,
++                          double theTolerance,
++                          bool   theSnapToFace = false);
+ 
+ occ::handle<Geom2d_BSplineCurve> ChFiKPart_PCurve(const gp_Pnt2d& UV1,
+                                                   const gp_Pnt2d& UV2,
+diff --git a/src/ModelingAlgorithms/TKFillet/ChFiKPart/ChFiKPart_ComputeData_FilPlnCon.cxx b/src/ModelingAlgorithms/TKFillet/ChFiKPart/ChFiKPart_ComputeData_FilPlnCon.cxx
+index b07b6f5de..1f654ef60 100644
+--- a/src/ModelingAlgorithms/TKFillet/ChFiKPart/ChFiKPart_ComputeData_FilPlnCon.cxx
++++ b/src/ModelingAlgorithms/TKFillet/ChFiKPart/ChFiKPart_ComputeData_FilPlnCon.cxx
+@@ -288,18 +288,7 @@ bool ChFiKPart_MakeFillet(TopOpeBRepDS_DataStructure&         DStr,
+   {
+     careaboutsens = true;
+   }
+-  if (u >= fu - tol && u < fu)
+-  {
+-    u = fu;
+-  }
+-  if (u <= lu + tol && u > lu)
+-  {
+-    u = lu;
+-  }
+-  if (u < fu || u > lu)
+-  {
+-    u = ElCLib::InPeriod(u, fu, fu + 2 * M_PI);
+-  }
++  u = ChFiKPart_InPeriod(u, fu, lu, 2 * M_PI, tol, true);
+   ElSLib::D1(u, v, Con, PP, deru, derv);
+   gp_Dir   norCon = deru.Crossed(derv);
+   gp_Dir2d d2dCon = gp::DX2d();
+diff --git a/src/ModelingAlgorithms/TKFillet/ChFiKPart/ChFiKPart_ComputeData_FilPlnCyl.cxx b/src/ModelingAlgorithms/TKFillet/ChFiKPart/ChFiKPart_ComputeData_FilPlnCyl.cxx
+index e05029f3b..2efda9852 100644
+--- a/src/ModelingAlgorithms/TKFillet/ChFiKPart/ChFiKPart_ComputeData_FilPlnCyl.cxx
++++ b/src/ModelingAlgorithms/TKFillet/ChFiKPart/ChFiKPart_ComputeData_FilPlnCyl.cxx
+@@ -144,11 +144,7 @@ bool ChFiKPart_MakeFillet(TopOpeBRepDS_DataStructure&         DStr,
+ 
+   double UOnCyl, VOnCyl, UOnPln, VOnPln;
+   ElSLib::Parameters(Cyl, OrFillet, UOnCyl, VOnCyl);
+-  constexpr double tesp = Precision::Confusion();
+-  if (UOnCyl < fu - tesp || UOnCyl > lu + tesp)
+-  {
+-    UOnCyl = ElCLib::InPeriod(UOnCyl, fu, fu + 2 * M_PI);
+-  }
++  UOnCyl = ChFiKPart_InPeriod(UOnCyl, fu, lu, 2 * M_PI, Precision::Confusion());
+   ElSLib::Parameters(Pln, OrFillet, UOnPln, VOnPln);
+ 
+   gp_Vec XDir, OtherDir;
+@@ -548,18 +544,7 @@ bool ChFiKPart_MakeFillet(TopOpeBRepDS_DataStructure&         DStr,
+   {
+     careaboutsens = true;
+   }
+-  if (u >= fu - tol && u < fu)
+-  {
+-    u = fu;
+-  }
+-  if (u <= lu + tol && u > lu)
+-  {
+-    u = lu;
+-  }
+-  if (u < fu || u > lu)
+-  {
+-    u = ChFiKPart_InPeriod(u, fu, fu + 2 * M_PI, tol);
+-  }
++  u = ChFiKPart_InPeriod(u, fu, lu, 2 * M_PI, tol, true);
+   ElSLib::D1(u, v, Cyl, PP, deru, derv);
+   gp_Dir   norcyl = deru.Crossed(derv);
+   gp_Dir2d d2dCyl = gp::DX2d();

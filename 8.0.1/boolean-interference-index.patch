@@ -1,0 +1,455 @@
+diff --git a/src/ModelingAlgorithms/TKBO/BOPAlgo/BOPAlgo_PaveFiller_6.cxx b/src/ModelingAlgorithms/TKBO/BOPAlgo/BOPAlgo_PaveFiller_6.cxx
+index ac522f554db51db078bf3da8b7ab0908e27affa2..e0618abc2b505f1bcd1028feb0c7510348060ca6 100644
+--- a/src/ModelingAlgorithms/TKBO/BOPAlgo/BOPAlgo_PaveFiller_6.cxx
++++ b/src/ModelingAlgorithms/TKBO/BOPAlgo/BOPAlgo_PaveFiller_6.cxx
+@@ -75,6 +75,10 @@
+ #include <TopoDS_Vertex.hxx>
+ #include <TopoDS_Shape.hxx>
+ #include <TopTools_ShapeMapHasher.hxx>
++
++#include <algorithm>
++#include <vector>
++
+ class BOPDS_PaveBlock;
+ 
+ static double ToleranceFF(const BRepAdaptor_Surface& aBAS1, const BRepAdaptor_Surface& aBAS2);
+@@ -282,6 +286,149 @@ typedef NCollection_DynamicArray<BOPAlgo_FaceFace> BOPAlgo_VectorOfFaceFace;
+ 
+ //=================================================================================================
+ 
++namespace
++{
++//! Look up interference rows by one of their two source subshapes.
++class InterferenceLookup
++{
++public:
++  InterferenceLookup() = default;
++
++  template <class Records>
++  InterferenceLookup(const Records& theRecords, const int thePairCount)
++  {
++    // Small scans cost less than building and querying an index.
++    if (thePairCount < 8 || theRecords.Length() < 64)
++    {
++      return;
++    }
++
++    for (int anIndex = 0; anIndex < theRecords.Length(); ++anIndex)
++    {
++      // For edge/face records this is the edge. A single face can be crossed by many edges.
++      const int         aKey  = theRecords(anIndex).Index1();
++      std::vector<int>* aRows = myRows.ChangeSeek(aKey);
++      if (aRows == nullptr)
++      {
++        aRows = myRows.Bound(aKey, std::vector<int>());
++      }
++      aRows->push_back(anIndex);
++    }
++    mySize = theRecords.Length();
++  }
++
++  template <class Records, class Visitor>
++  void ForMatching(const Records&              theRecords,
++                   const NCollection_Map<int>& theSubShapes,
++                   Visitor                     theVisit) const
++  {
++    auto visit = [&](const int theIndex) {
++      const auto& aRecord = theRecords(theIndex);
++      if (aRecord.HasIndexNew() && theSubShapes.Contains(aRecord.Index1())
++          && theSubShapes.Contains(aRecord.Index2()))
++      {
++        theVisit(aRecord);
++      }
++    };
++
++    if (mySize != theRecords.Length())
++    {
++      for (int anIndex = 0; anIndex < theRecords.Length(); ++anIndex)
++      {
++        visit(anIndex);
++      }
++      return;
++    }
++
++    std::vector<int> aCandidates;
++    for (const int aShape : theSubShapes)
++    {
++      if (const std::vector<int>* aRows = myRows.Seek(aShape))
++      {
++        for (const int anIndex : *aRows)
++        {
++          const auto& aRecord = theRecords(anIndex);
++          if (aRecord.HasIndexNew() && theSubShapes.Contains(aRecord.Index2()))
++          {
++            aCandidates.push_back(anIndex);
++          }
++        }
++      }
++    }
++    // Match the original table order for seed points and coincident vertices.
++    std::sort(aCandidates.begin(), aCandidates.end());
++    for (const int anIndex : aCandidates)
++    {
++      theVisit(theRecords(anIndex));
++    }
++  }
++
++private:
++  NCollection_DataMap<int, std::vector<int>> myRows;
++  int                                        mySize = -1;
++};
++
++struct SectionVertexLookup
++{
++  SectionVertexLookup() = default;
++
++  SectionVertexLookup(BOPDS_DS& theDS, const int thePairCount)
++      : VV(theDS.InterfVV(), thePairCount),
++        VE(theDS.InterfVE(), thePairCount),
++        EE(theDS.InterfEE(), thePairCount),
++        VF(theDS.InterfVF(), thePairCount),
++        EF(theDS.InterfEF(), thePairCount)
++  {
++  }
++
++  InterferenceLookup VV, VE, EE, VF, EF;
++};
++
++void AddFaceSubShapes(const BOPDS_DS& theDS, const int theFace, NCollection_Map<int>& theSubShapes)
++{
++  theSubShapes.Add(theFace);
++  for (const int aShape : theDS.ShapeInfo(theFace).SubShapes())
++  {
++    theSubShapes.Add(aShape);
++  }
++}
++
++void FindStickVertices(BOPDS_DS&                  theDS,
++                       const SectionVertexLookup& theLookup,
++                       const int                  theFace1,
++                       const int                  theFace2,
++                       NCollection_Map<int>&      theVertices,
++                       NCollection_Map<int>&      theEFVertices,
++                       NCollection_Map<int>&      theSubShapes)
++{
++  theSubShapes.Clear();
++  AddFaceSubShapes(theDS, theFace1, theSubShapes);
++  AddFaceSubShapes(theDS, theFace2, theSubShapes);
++  auto addVertex = [&](const BOPDS_Interf& theRecord) {
++    int aVertex = theRecord.IndexNew();
++    theDS.HasShapeSD(aVertex, aVertex);
++    theVertices.Add(aVertex);
++    return aVertex;
++  };
++  theLookup.VV.ForMatching(theDS.InterfVV(), theSubShapes, addVertex);
++  theLookup.VE.ForMatching(theDS.InterfVE(), theSubShapes, addVertex);
++  theLookup.EE.ForMatching(theDS.InterfEE(), theSubShapes, addVertex);
++  theLookup.VF.ForMatching(theDS.InterfVF(), theSubShapes, addVertex);
++  theLookup.EF.ForMatching(theDS.InterfEF(), theSubShapes, [&](const BOPDS_InterfEF& theRecord) {
++    theEFVertices.Add(addVertex(theRecord));
++  });
++}
++
++void FindEFPoints(BOPDS_DS&                          theDS,
++                  IntTools_Context&                  theContext,
++                  const InterferenceLookup&          theLookup,
++                  const int                          nF1,
++                  const int                          nF2,
++                  NCollection_List<IntSurf_PntOn2S>& aListOfPnts);
++} // namespace
++
++//=================================================================================================
++
+ void BOPAlgo_PaveFiller::PerformFF(const Message_ProgressRange& theRange)
+ {
+   // Update face info for all Face/Face intersection pairs
+@@ -359,6 +506,8 @@ void BOPAlgo_PaveFiller::PerformFF(const Message_ProgressRange& theRange)
+     }
+   }
+ 
++  const InterferenceLookup anEFPoints(myDS->InterfEF(), myGlue == BOPAlgo_GlueOff ? iSize : 0);
++
+   // Prepare the pairs of faces for intersection
+   BOPAlgo_VectorOfFaceFace aVFaceFace;
+   myIterator->Initialize(TopAbs_FACE, TopAbs_FACE);
+@@ -496,7 +645,7 @@ void BOPAlgo_PaveFiller::PerformFF(const Message_ProgressRange& theRange)
+       aFaceFace.SetTolFF(aTolFF);
+       //
+       NCollection_List<IntSurf_PntOn2S> aListOfPnts;
+-      GetEFPnts(nF1, nF2, aListOfPnts);
++      FindEFPoints(*myDS, *myContext, anEFPoints, nF1, nF2, aListOfPnts);
+       int aNbLP = aListOfPnts.Extent();
+       if (aNbLP)
+       {
+@@ -721,6 +870,7 @@ void BOPAlgo_PaveFiller::MakeBlocks(const Message_ProgressRange& theRange)
+   // aNbFF may be increased while processing this loop, because it is necessary to recheck
+   // some of Face-Face intersections to avoid missing section edges
+   // aNbFF will be increased to the number of potentially problematic Face-Face intersections
++  const SectionVertexLookup aVertexLookup(*myDS, aNbFF);
+   const int aNbFFPrev = aNbFF;
+   for (i = 0; i < aNbFF; ++i, aPS.Next())
+   {
+@@ -791,7 +941,7 @@ void BOPAlgo_PaveFiller::MakeBlocks(const Message_ProgressRange& theRange)
+     }
+     //
+     // 2. Treat Curves
+-    GetStickVertices(nF1, nF2, aMVStick, aMVEF, aMI);
++    FindStickVertices(*myDS, aVertexLookup, nF1, nF2, aMVStick, aMVEF, aMI);
+     //
+     for (j = 0; j < aNbC; ++j)
+     {
+@@ -1201,6 +1351,7 @@ void BOPAlgo_PaveFiller::PostTreatFF(
+   //
+ 
+   // Find unused vertices
++  const SectionVertexLookup                                     aVertexLookup(*myDS, aNbFF);
+   NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> VertsUnused;
+   NCollection_Map<int>                                          IndMap;
+   for (int i = 0; i < aNbFF; i++)
+@@ -1210,7 +1361,7 @@ void BOPAlgo_PaveFiller::PostTreatFF(
+     aFF.Indices(nF1, nF2);
+ 
+     NCollection_Map<int> aMV, aMVEF, aMI;
+-    GetStickVertices(nF1, nF2, aMV, aMVEF, aMI);
++    FindStickVertices(*myDS, aVertexLookup, nF1, nF2, aMV, aMVEF, aMI);
+     NCollection_DynamicArray<BOPDS_Curve>& aVC = aFF.ChangeCurves();
+     RemoveUsedVertices(aVC, aMV);
+ 
+@@ -2605,86 +2756,87 @@ bool BOPAlgo_PaveFiller::ExtendedTolerance(const int                   nV,
+ 
+ //=================================================================================================
+ 
+-void BOPAlgo_PaveFiller::GetEFPnts(const int                          nF1,
+-                                   const int                          nF2,
+-                                   NCollection_List<IntSurf_PntOn2S>& aListOfPnts)
++namespace
+ {
+-  int                  nE, nF, nFOpposite, aNbEFs, i;
+-  double               U1, U2, V1, V2, f, l;
+-  NCollection_Map<int> aMI;
+-  //
+-  // collect indexes of all shapes from nF1 and nF2.
+-  GetFullShapeMap(nF1, aMI);
+-  GetFullShapeMap(nF2, aMI);
+-  //
+-  NCollection_DynamicArray<BOPDS_InterfEF>& aEFs = myDS->InterfEF();
+-  aNbEFs                                         = aEFs.Length();
+-  //
+-  for (i = 0; i < aNbEFs; ++i)
+-  {
+-    const BOPDS_InterfEF& aEF = aEFs(i);
+-    if (aEF.HasIndexNew())
++void FindEFPoints(BOPDS_DS&                          theDS,
++                  IntTools_Context&                  theContext,
++                  const InterferenceLookup&          theLookup,
++                  const int                          nF1,
++                  const int                          nF2,
++                  NCollection_List<IntSurf_PntOn2S>& aListOfPnts)
++{
++  NCollection_Map<int> aSubShapes;
++  AddFaceSubShapes(theDS, nF1, aSubShapes);
++  AddFaceSubShapes(theDS, nF2, aSubShapes);
++  theLookup.ForMatching(theDS.InterfEF(), aSubShapes, [&](const BOPDS_InterfEF& aEF) {
++    int    nE, nFOpposite;
++    double U1, V1, U2, V2, f, l;
++    aEF.Indices(nE, nFOpposite);
++    const IntTools_CommonPrt& aCP        = aEF.CommonPart();
++    double                    aPar       = aCP.VertexParameter1();
++    const TopoDS_Edge&        aE         = (*(TopoDS_Edge*)(&theDS.Shape(nE)));
++    const TopoDS_Face&        aFOpposite = (*(TopoDS_Face*)(&theDS.Shape(nFOpposite)));
++    //
++    const occ::handle<Geom_Curve>& aCurve = BRep_Tool::Curve(aE, f, l);
++    //
++    const int                 nF      = (nFOpposite == nF1) ? nF2 : nF1;
++    const TopoDS_Face&        aF      = (*(TopoDS_Face*)(&theDS.Shape(nF)));
++    occ::handle<Geom2d_Curve> aPCurve = BRep_Tool::CurveOnSurface(aE, aF, f, l);
++    //
++    GeomAPI_ProjectPointOnSurf& aProj = theContext.ProjPS(aFOpposite);
++    //
++    gp_Pnt aPoint;
++    aCurve->D0(aPar, aPoint);
++    IntSurf_PntOn2S aPnt;
++    if (!aPCurve.IsNull())
+     {
+-      aEF.Indices(nE, nFOpposite);
+-      if (aMI.Contains(nE) && aMI.Contains(nFOpposite))
++      gp_Pnt2d aP2d = aPCurve->Value(aPar);
++      aProj.Perform(aPoint);
++      if (aProj.IsDone())
+       {
+-        const IntTools_CommonPrt& aCP        = aEF.CommonPart();
+-        double                    aPar       = aCP.VertexParameter1();
+-        const TopoDS_Edge&        aE         = (*(TopoDS_Edge*)(&myDS->Shape(nE)));
+-        const TopoDS_Face&        aFOpposite = (*(TopoDS_Face*)(&myDS->Shape(nFOpposite)));
+-        //
+-        const occ::handle<Geom_Curve>& aCurve = BRep_Tool::Curve(aE, f, l);
+-        //
+-        nF                                = (nFOpposite == nF1) ? nF2 : nF1;
+-        const TopoDS_Face&        aF      = (*(TopoDS_Face*)(&myDS->Shape(nF)));
+-        occ::handle<Geom2d_Curve> aPCurve = BRep_Tool::CurveOnSurface(aE, aF, f, l);
+-        //
+-        GeomAPI_ProjectPointOnSurf& aProj = myContext->ProjPS(aFOpposite);
+-        //
+-        gp_Pnt aPoint;
+-        aCurve->D0(aPar, aPoint);
+-        IntSurf_PntOn2S aPnt;
+-        if (!aPCurve.IsNull())
++        aProj.LowerDistanceParameters(U1, V1);
++        if (nF == nF1)
+         {
+-          gp_Pnt2d aP2d = aPCurve->Value(aPar);
+-          aProj.Perform(aPoint);
+-          if (aProj.IsDone())
+-          {
+-            aProj.LowerDistanceParameters(U1, V1);
+-            if (nF == nF1)
+-            {
+-              aPnt.SetValue(aP2d.X(), aP2d.Y(), U1, V1);
+-            }
+-            else
+-            {
+-              aPnt.SetValue(U1, V1, aP2d.X(), aP2d.Y());
+-            }
+-            aListOfPnts.Append(aPnt);
+-          }
++          aPnt.SetValue(aP2d.X(), aP2d.Y(), U1, V1);
+         }
+         else
+         {
+-          GeomAPI_ProjectPointOnSurf& aProj1 = myContext->ProjPS(aF);
+-          aProj1.Perform(aPoint);
+-          aProj.Perform(aPoint);
+-          if (aProj1.IsDone() && aProj.IsDone())
+-          {
+-            aProj1.LowerDistanceParameters(U1, V1);
+-            aProj.LowerDistanceParameters(U2, V2);
+-            if (nF == nF1)
+-            {
+-              aPnt.SetValue(U1, V1, U2, V2);
+-            }
+-            else
+-            {
+-              aPnt.SetValue(U2, V2, U1, V1);
+-            }
+-            aListOfPnts.Append(aPnt);
+-          }
++          aPnt.SetValue(U1, V1, aP2d.X(), aP2d.Y());
+         }
++        aListOfPnts.Append(aPnt);
+       }
+     }
+-  }
++    else
++    {
++      GeomAPI_ProjectPointOnSurf& aProj1 = theContext.ProjPS(aF);
++      aProj1.Perform(aPoint);
++      aProj.Perform(aPoint);
++      if (aProj1.IsDone() && aProj.IsDone())
++      {
++        aProj1.LowerDistanceParameters(U1, V1);
++        aProj.LowerDistanceParameters(U2, V2);
++        if (nF == nF1)
++        {
++          aPnt.SetValue(U1, V1, U2, V2);
++        }
++        else
++        {
++          aPnt.SetValue(U2, V2, U1, V1);
++        }
++        aListOfPnts.Append(aPnt);
++      }
++    }
++  });
++}
++} // namespace
++
++//=================================================================================================
++
++void BOPAlgo_PaveFiller::GetEFPnts(const int                          nF1,
++                                   const int                          nF2,
++                                   NCollection_List<IntSurf_PntOn2S>& aListOfPnts)
++{
++  FindEFPoints(*myDS, *myContext, InterferenceLookup(), nF1, nF2, aListOfPnts);
+ }
+ 
+ //=================================================================================================
+@@ -2850,77 +3002,14 @@ void BOPAlgo_PaveFiller::GetStickVertices(const int             nF1,
+                                           NCollection_Map<int>& aMVEF,
+                                           NCollection_Map<int>& aMI)
+ {
+-  int nS1, nS2, nVNew, aTypeInt, i;
+-  //
+-  NCollection_DynamicArray<BOPDS_InterfVV>& aVVs = myDS->InterfVV();
+-  NCollection_DynamicArray<BOPDS_InterfVE>& aVEs = myDS->InterfVE();
+-  NCollection_DynamicArray<BOPDS_InterfEE>& aEEs = myDS->InterfEE();
+-  NCollection_DynamicArray<BOPDS_InterfVF>& aVFs = myDS->InterfVF();
+-  NCollection_DynamicArray<BOPDS_InterfEF>& aEFs = myDS->InterfEF();
+-  //
+-  int aNbLines[5] = {aVVs.Length(), aVEs.Length(), aEEs.Length(), aVFs.Length(), aEFs.Length()};
+-  // collect indices of all shapes from nF1 and nF2.
+-  aMI.Clear();
+-  GetFullShapeMap(nF1, aMI);
+-  GetFullShapeMap(nF2, aMI);
+-  //
+-  // collect VV, VE, EE, VF interferences
+-  for (aTypeInt = 0; aTypeInt < 4; ++aTypeInt)
+-  {
+-    for (i = 0; i < aNbLines[aTypeInt]; ++i)
+-    {
+-      BOPDS_Interf* aInt = (aTypeInt == 0)
+-                             ? (BOPDS_Interf*)(&aVVs(i))
+-                             : ((aTypeInt == 1) ? (BOPDS_Interf*)(&aVEs(i))
+-                                                : ((aTypeInt == 2) ? (BOPDS_Interf*)(&aEEs(i))
+-                                                                   : (BOPDS_Interf*)(&aVFs(i))));
+-      if (aInt->HasIndexNew())
+-      {
+-        aInt->Indices(nS1, nS2);
+-        if (aMI.Contains(nS1) && aMI.Contains(nS2))
+-        {
+-          nVNew = aInt->IndexNew();
+-          myDS->HasShapeSD(nVNew, nVNew);
+-          aMVStick.Add(nVNew);
+-        }
+-      }
+-    }
+-  }
+-  // collect EF interferences
+-  for (i = 0; i < aNbLines[4]; ++i)
+-  {
+-    const BOPDS_InterfEF& aInt = aEFs(i);
+-    if (aInt.HasIndexNew())
+-    {
+-      aInt.Indices(nS1, nS2);
+-      if (aMI.Contains(nS1) && aMI.Contains(nS2))
+-      {
+-        nVNew = aInt.IndexNew();
+-        myDS->HasShapeSD(nVNew, nVNew);
+-        aMVStick.Add(nVNew);
+-        aMVEF.Add(nVNew);
+-      }
+-    }
+-  }
++  FindStickVertices(*myDS, SectionVertexLookup(), nF1, nF2, aMVStick, aMVEF, aMI);
+ }
+ 
+ //=================================================================================================
+ 
+ void BOPAlgo_PaveFiller::GetFullShapeMap(const int nF, NCollection_Map<int>& aMI)
+ {
+-  NCollection_List<int>::Iterator aIt;
+-  int                             nS;
+-  //
+-  const BOPDS_ShapeInfo&       aSI = myDS->ShapeInfo(nF);
+-  const NCollection_List<int>& aLI = aSI.SubShapes();
+-  //
+-  aMI.Add(nF);
+-  aIt.Initialize(aLI);
+-  for (; aIt.More(); aIt.Next())
+-  {
+-    nS = aIt.Value();
+-    aMI.Add(nS);
+-  }
++  AddFaceSubShapes(*myDS, nF, aMI);
+ }
+ 
+ //=================================================================================================

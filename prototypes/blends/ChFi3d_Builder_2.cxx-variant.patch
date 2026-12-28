@@ -1,0 +1,111 @@
+diff --git a/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder_2.cxx b/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder_2.cxx
+index 535877902..76a914688 100644
+--- a/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder_2.cxx
++++ b/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder_2.cxx
+@@ -1201,7 +1201,8 @@ bool ChFi3d_Builder::StartSol(
+   occ::handle<BRepAdaptor_Surface>&   HSBis, // Face of support
+   gp_Pnt2d&                           PBis,  // and its point
+   const bool                          decroch,
+-  const TopoDS_Vertex&                Vref) const
++  const TopoDS_Vertex&                Vref,
++  TopoDS_Face&                        theHitWall) const
+ {
+   RecP       = false;
+   RecS       = false;
+@@ -1531,6 +1532,10 @@ bool ChFi3d_Builder::StartSol(
+         {
+           if (ex.Current().IsSame(Vref))
+           {
++            if (!aCommonPoint.IsVertex() || !aCommonPoint.Vertex().IsSame(Vref))
++            {
++              theHitWall = Fv;
++            }
+             c1obstacle = false;
+             break;
+           }
+@@ -2401,6 +2406,7 @@ void ChFi3d_Builder::PerformSetOfSurfOnElSpine(const occ::handle<ChFiDS_ElSpine>
+   double First   = wf;
+   double Last    = wl;
+   bool   Ok1 = true, Ok2 = true;
++  TopoDS_Face aHitWall;
+   // Restore the next KPart if it exists
+   TopoDS_Vertex Vref;
+   if (ref.IsNull() && raf.IsNull())
+@@ -2462,7 +2468,8 @@ void ChFi3d_Builder::PerformSetOfSurfOnElSpine(const occ::handle<ChFiDS_ElSpine>
+                    HS3,
+                    pp3,
+                    decroch1,
+-                   Vref);
++                   Vref,
++                   aHitWall);
+     Ok2 = StartSol(Spine,
+                    HS2,
+                    pp2,
+@@ -2480,7 +2487,8 @@ void ChFi3d_Builder::PerformSetOfSurfOnElSpine(const occ::handle<ChFiDS_ElSpine>
+                    HS4,
+                    pp4,
+                    decroch2,
+-                   Vref);
++                   Vref,
++                   aHitWall);
+     HC1.Nullify();
+     HC2.Nullify();
+ 
+@@ -2537,6 +2545,7 @@ void ChFi3d_Builder::PerformSetOfSurfOnElSpine(const occ::handle<ChFiDS_ElSpine>
+   while (!fini)
+   {
+     // are these the ends (no extension on periodic).
++    aHitWall.Nullify();
+     Ok1 = true, Ok2 = true;
+     if (!Spine->IsPeriodic())
+     {
+@@ -2608,7 +2617,8 @@ void ChFi3d_Builder::PerformSetOfSurfOnElSpine(const occ::handle<ChFiDS_ElSpine>
+                      HS3,
+                      pp3,
+                      decroch1,
+-                     Vref);
++                     Vref,
++                     aHitWall);
+       Ok2 = StartSol(Spine,
+                      HS2,
+                      pp2,
+@@ -2626,7 +2636,18 @@ void ChFi3d_Builder::PerformSetOfSurfOnElSpine(const occ::handle<ChFiDS_ElSpine>
+                      HS4,
+                      pp4,
+                      decroch2,
+-                     Vref);
++                     Vref,
++                     aHitWall);
++    }
++
++    // A hit inside the neighboring edge may occur before the blend reaches its end.
++    if (!Simul && !aHitWall.IsNull())
++    {
++      myObstacleStripe = Stripe;
++      if (TrimObstacleBlend(Vref, aHitWall))
++      {
++        return;
++      }
+     }
+ 
+     // No more connected faces. Construction of the tangent plane to continue the path
+@@ -3426,6 +3447,10 @@ void ChFi3d_Builder::PerformSetOfKGen(occ::handle<ChFiDS_Stripe>& Stripe, const
+   for (; ILES.More(); ILES.Next())
+   {
+     PerformSetOfSurfOnElSpine(ILES.Value(), Stripe, It1, It2, Simul);
++    if (myHasTrimmedObstacle)
++    {
++      return;
++    }
+   }
+   if (!Simul)
+   {
+@@ -4014,7 +4039,7 @@ void ChFi3d_Builder::PerformSetOfSurf(occ::handle<ChFiDS_Stripe>& Stripe, const
+ 
+   PerformSetOfKGen(Stripe, Simul);
+ 
+-  if (!Simul)
++  if (!Simul && !myHasTrimmedObstacle)
+   {
+     ChFi3d_MakeExtremities(Stripe, DStr, myEFMap, tolapp3d, tol2d);
+   }

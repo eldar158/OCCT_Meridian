@@ -1,0 +1,17 @@
+diff --git a/src/ModelingAlgorithms/TKTopAlgo/BRepExtrema/BRepExtrema_DistShapeShape.cxx b/src/ModelingAlgorithms/TKTopAlgo/BRepExtrema/BRepExtrema_DistShapeShape.cxx
+index ff87906d2..433f3d034 100644
+--- a/src/ModelingAlgorithms/TKTopAlgo/BRepExtrema/BRepExtrema_DistShapeShape.cxx
++++ b/src/ModelingAlgorithms/TKTopAlgo/BRepExtrema/BRepExtrema_DistShapeShape.cxx
+@@ -715,6 +715,12 @@ struct TreatmentFunctor
+     Message_ProgressScope       aScope(Ranges[theIndex],
+                                  nullptr,
+                                  ArrayOfArrays->Value(theIndex).Length());
++    // A previous band may have found a vertex inside the solid. Constructing
++    // the classifier prepares every face even if there are no points to test.
++    if (IsDone->load(std::memory_order_acquire) || !aScope.More())
++    {
++      return;
++    }
+     BRepClass3d_SolidClassifier aClassifier(Shape);
+ 
+     for (int i = 0; i < ArrayOfArrays->Value(theIndex).Length(); i++)

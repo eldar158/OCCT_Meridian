@@ -1,0 +1,175 @@
+diff --git a/src/ModelingAlgorithms/TKTopAlgo/BRepClass3d/BRepClass3d_SolidExplorer.cxx b/src/ModelingAlgorithms/TKTopAlgo/BRepClass3d/BRepClass3d_SolidExplorer.cxx
+--- a/src/ModelingAlgorithms/TKTopAlgo/BRepClass3d/BRepClass3d_SolidExplorer.cxx
++++ b/src/ModelingAlgorithms/TKTopAlgo/BRepClass3d/BRepClass3d_SolidExplorer.cxx
+@@ -19,6 +19,7 @@
+ 
+ //  Modified by skv - Thu Sep  4 12:29:30 2003 OCC578
+ 
++#include <BndLib_AddSurface.hxx>
+ #include <BRep_Tool.hxx>
+ #include <BRepAdaptor_Curve2d.hxx>
+ #include <BRepBndLib.hxx>
+@@ -42,6 +43,43 @@
+ #include <TopoDS_Shell.hxx>
+ #include <TopExp.hxx>
+ 
++#include <memory>
++
++namespace
++{
++// Owns the per-face state and delays constructing the sampled surface until needed.
++struct FaceIntersection
++{
++  explicit FaceIntersection(const TopoDS_Face& theFace)
++      : Face(theFace)
++  {
++    const BRepAdaptor_Surface aSurface(Face, true);
++    const GeomAbs_SurfaceType aType = aSurface.GetType();
++    if (aType == GeomAbs_BSplineSurface || aType == GeomAbs_BezierSurface)
++    {
++      // For spline surfaces this uses their control poles, without sampling
++      // the surface. The box includes the complete restricted UV domain.
++      const double aTolerance = BRep_Tool::Tolerance(Face) + Precision::Confusion();
++      BndLib_AddSurface::Add(aSurface, aTolerance, Box);
++    }
++  }
++
++  IntCurvesFace_Intersector& Get()
++  {
++    if (!Intersector)
++    {
++      Intersector.reset(new IntCurvesFace_Intersector(Face, Precision::Confusion(), Restricted, false));
++    }
++    return *Intersector;
++  }
++
++  TopoDS_Face                                Face;
++  Bnd_Box                                    Box;
++  bool                                       Restricted = true;
++  std::unique_ptr<IntCurvesFace_Intersector> Intersector;
++};
++} // namespace
++
+ //=======================================================================
+ // function : FindAPointInTheFace
+ // purpose  : Compute a point P in the face  F. Param is a Real in
+@@ -266,8 +304,8 @@
+   int  NbPntCalc = 0;
+   if (myMapOfInter.IsBound(Face))
+   {
+-    void* ptr      = (void*)(myMapOfInter.Find(Face));
+-    bool  IsInside = true;
++    const void* ptr = myMapOfInter.Find(Face);
++    bool IsInside = true;
+     if (IsNotUper)
+     {
+       IsInside = (u_ >= U1) && (u_ <= U2);
+@@ -278,7 +316,7 @@
+     }
+     if (ptr)
+     {
+-      const IntCurvesFace_Intersector& TheIntersector = (*((IntCurvesFace_Intersector*)ptr));
++      const IntCurvesFace_Intersector& TheIntersector = Intersector(Face);
+       // Check if the point is already in the face
+       if (IsInside && (ClassifyUVPoint(TheIntersector, surf, gp_Pnt2d(u_, v_)) == TopAbs_IN))
+       {
+@@ -534,12 +572,13 @@
+         if (aClass.PerformInfinitePoint() == TopAbs_IN)
+         {
+           aRestr = false;
+-          if (myMapOfInter.IsBound(face))
++          if (void* const* aPtr = myMapOfInter.Seek(face))
+           {
+-            myMapOfInter.UnBind(face);
+-            void* ptr =
+-              (void*)(new IntCurvesFace_Intersector(face, Precision::Confusion(), aRestr, false));
+-            myMapOfInter.Bind(face, ptr);
++            FaceIntersection* anEntry = static_cast<FaceIntersection*>(*aPtr);
++            anEntry->Face = face;
++            anEntry->Restricted = false;
++            anEntry->Box.SetVoid();
++            anEntry->Intersector.reset();
+           }
+         }
+         else
+@@ -886,9 +925,7 @@
+   NCollection_DataMap<TopoDS_Shape, void*, TopTools_ShapeMapHasher>::Iterator iter(myMapOfInter);
+   for (; iter.More(); iter.Next())
+   {
+-    void*& aPtr = iter.ChangeValue();
+-    delete (IntCurvesFace_Intersector*)aPtr;
+-    aPtr = nullptr;
++    delete static_cast<FaceIntersection*>(iter.Value());
+   }
+   myMapOfInter.Clear();
+ }
+@@ -903,17 +940,7 @@
+   myShape       = S;
+   myFirstFace   = 0;
+   myParamOnEdge = 0.512345;
+-  //-- Exploring of the Map and removal of allocated objects
+-
+-  NCollection_DataMap<TopoDS_Shape, void*, TopTools_ShapeMapHasher>::Iterator iter(myMapOfInter);
+-  for (; iter.More(); iter.Next())
+-  {
+-    void*& aPtr = iter.ChangeValue();
+-    delete (IntCurvesFace_Intersector*)aPtr;
+-    aPtr = nullptr;
+-  }
+-
+-  myMapOfInter.Clear();
++  Destroy();
+ 
+   myReject = true; //-- case of infinite solid (without any face)
+ 
+@@ -921,8 +948,18 @@
+   for (Expl.Init(S, TopAbs_FACE); Expl.More(); Expl.Next())
+   {
+     const TopoDS_Face Face = TopoDS::Face(Expl.Current());
+-    void* ptr = (void*)(new IntCurvesFace_Intersector(Face, Precision::Confusion(), true, false));
+-    myMapOfInter.Bind(Face, ptr);
++    std::unique_ptr<FaceIntersection> anEntry(new FaceIntersection(Face));
++    if (void** aPrevious = myMapOfInter.ChangeSeek(Face))
++    {
++      // Shape identity ignores orientation. Keep the last occurrence, as Bind did.
++      delete static_cast<FaceIntersection*>(*aPrevious);
++      *aPrevious = anEntry.release();
++    }
++    else
++    {
++      myMapOfInter.Bind(Face, anEntry.get());
++      anEntry.release();
++    }
+     myReject = false; //-- at least one face in the solid
+   }
+ 
+@@ -1081,9 +1118,15 @@
+ // purpose  : returns True if the face is rejected.
+ //=======================================================================
+ 
+-bool BRepClass3d_SolidExplorer::RejectFace(const gp_Lin&) const
+-{
+-  return (false);
++bool BRepClass3d_SolidExplorer::RejectFace(const gp_Lin& theLine) const
++{
++  if (!myFaceExplorer.More())
++  {
++    return false;
++  }
++  const auto* anEntry =
++    static_cast<const FaceIntersection*>(myMapOfInter.Find(myFaceExplorer.Current()));
++  return !anEntry->Box.IsVoid() && !anEntry->Box.IsOpen() && anEntry->Box.IsOut(theLine);
+ }
+ 
+ //=======================================================================
+@@ -1104,9 +1147,7 @@
+ 
+ IntCurvesFace_Intersector& BRepClass3d_SolidExplorer::Intersector(const TopoDS_Face& F) const
+ {
+-  void*                      ptr  = (void*)(myMapOfInter.Find(F));
+-  IntCurvesFace_Intersector& curr = (*((IntCurvesFace_Intersector*)ptr));
+-  return curr;
++  return static_cast<FaceIntersection*>(myMapOfInter.Find(F))->Get();
+ }
+ 
+ //=================================================================================================

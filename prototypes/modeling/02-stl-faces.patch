@@ -1,0 +1,24 @@
+diff --git a/src/ModelingAlgorithms/TKTopAlgo/BRepBuilderAPI/BRepBuilderAPI_MakeShapeOnMesh.cxx b/src/ModelingAlgorithms/TKTopAlgo/BRepBuilderAPI/BRepBuilderAPI_MakeShapeOnMesh.cxx
+index 3adbfdf54..b26b92245 100644
+--- a/src/ModelingAlgorithms/TKTopAlgo/BRepBuilderAPI/BRepBuilderAPI_MakeShapeOnMesh.cxx
++++ b/src/ModelingAlgorithms/TKTopAlgo/BRepBuilderAPI/BRepBuilderAPI_MakeShapeOnMesh.cxx
+@@ -255,7 +255,18 @@ void BRepBuilderAPI_MakeShapeOnMesh::Build(const Message_ProgressRange& theRange
+     const gp_Dir aNorm(aN);
+     gp_Pln       aPln(myMesh->Node(anIdx[0]), aNorm);
+ 
+-    BRepBuilderAPI_MakeFace aFaceMaker(aPln, aWire);
++    // The plane normal was built from the directed edges of this triangle.
++    // Checking the winding again is only necessary when rounding or the
++    // vertex tolerance could make the projected triangle ambiguous.
++    const gp_Pnt aP1 = myMesh->Node(anIdx[0]);
++    const gp_Pnt aP2 = myMesh->Node(anIdx[1]);
++    const gp_Pnt aP3 = myMesh->Node(anIdx[2]);
++    const double aMaxLength = std::max({aP1.Distance(aP2), aP2.Distance(aP3), aP3.Distance(aP1)});
++    const double aCoordScale = std::max({aP1.XYZ().Modulus(), aP2.XYZ().Modulus(), aP3.XYZ().Modulus()});
++    const double aMinHeight = std::max(Precision::Confusion(), Epsilon(aCoordScale)) * 64.0;
++    const double aTwiceArea = gp_Vec(aP1, aP2).Crossed(gp_Vec(aP1, aP3)).Magnitude();
++    const bool checkWinding = !(aTwiceArea > aMaxLength * aMinHeight);
++    BRepBuilderAPI_MakeFace aFaceMaker(aPln, aWire, checkWinding);
+     const TopoDS_Face&      aFace = aFaceMaker.Face();
+ 
+     aBB.Add(aResult, aFace);

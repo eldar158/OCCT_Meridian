@@ -1,0 +1,75 @@
+diff --git a/src/ModelingAlgorithms/TKFillet/BRepBlend/BRepBlend_SurfRstConstRad.cxx b/src/ModelingAlgorithms/TKFillet/BRepBlend/BRepBlend_SurfRstConstRad.cxx
+index 247392c77117376b147a17bbe98df34bfbce4a70..c2666c2447d3dd7b92e5acc923771039f5942288 100644
+--- a/src/ModelingAlgorithms/TKFillet/BRepBlend/BRepBlend_SurfRstConstRad.cxx
++++ b/src/ModelingAlgorithms/TKFillet/BRepBlend/BRepBlend_SurfRstConstRad.cxx
+@@ -366,7 +366,12 @@ bool BRepBlend_SurfRstConstRad::IsSolution(const math_Vector& Sol, const double
+     secmember(3) = -2. * (temp.Dot(resul));
+ 
+     math_Gauss Resol(gradsol);
+-    if (Resol.IsDone())
++    // A restriction tangent to the section plane does not define a contact tangent.
++    if (std::abs(gradsol(2, 3)) <= Precision::Angular() * d1.Magnitude())
++    {
++      istangent = true;
++    }
++    else if (Resol.IsDone())
+     {
+       Resol.Solve(secmember);
+       istangent = false;
+diff --git a/src/ModelingAlgorithms/TKFillet/BRepBlend/BRepBlend_SurfRstLineBuilder.cxx b/src/ModelingAlgorithms/TKFillet/BRepBlend/BRepBlend_SurfRstLineBuilder.cxx
+index 1a794d7a31590cc1798dad2390b72e88bbf4d5f3..d5f163f17031f7d54c680bf62887987382913516 100644
+--- a/src/ModelingAlgorithms/TKFillet/BRepBlend/BRepBlend_SurfRstLineBuilder.cxx
++++ b/src/ModelingAlgorithms/TKFillet/BRepBlend/BRepBlend_SurfRstLineBuilder.cxx
+@@ -497,6 +497,21 @@ void BRepBlend_SurfRstLineBuilder::InternalPerform(Blend_SurfRstFunction&  Func,
+     if (rsnld.IsDone())
+     {
+       rsnld.Root(sol);
++      if (line->NbPoints() == 1 && previousP.IsTangencyPoint()
++          && (std::abs(sol(3) - infbound(3)) <= tolerance(3)
++              || std::abs(sol(3) - supbound(3)) <= tolerance(3))
++          && !Precision::IsInfinite(infbound(3)) && !Precision::IsInfinite(supbound(3))
++          && !Func.IsSolution(sol, tolpoint3d))
++      {
++        // A tangent start can pin the root at the endpoint of the restriction.
++        math_Vector aSeed = parinit;
++        aSeed(3)          = infbound(3) + 0.5 * (supbound(3) - infbound(3));
++        rsnld.Perform(Func, aSeed, infbound, supbound);
++        if (rsnld.IsDone())
++        {
++          rsnld.Root(sol);
++        }
++      }
+       if (!CheckInside(Func, situonc, situons, decroch) && line->NbPoints() == 1)
+       {
+         State    = Blend_StepTooLarge;
+diff --git a/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder_6.cxx b/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder_6.cxx
+index fa131d481efb0595f1ecd9bf3c1bd3a13e81393c..ec4faafc00ca3c5f3a764add1295a9f62cf445b9 100644
+--- a/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder_6.cxx
++++ b/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder_6.cxx
+@@ -39,6 +39,7 @@
+ #include <BRepBlend_AppFuncRstRst.hxx>
+ #include <BRepBlend_AppSurf.hxx>
+ #include <BRepBlend_AppSurface.hxx>
++#include <BRepBlend_AppSurf.hxx>
+ #include <BRepBlend_ConstRad.hxx>
+ #include <BRepBlend_ConstRadInv.hxx>
+ #include <BRepBlend_Line.hxx>
+@@ -561,6 +562,18 @@ bool ChFi3d_Builder::CompleteData(occ::handle<ChFiDS_SurfData>&         Data,
+                                   const TopAbs_Orientation              Or,
+                                   const bool                            Reversed)
+ {
++  if (lin->Point(1).IsTangencyPoint() || lin->Point(lin->NbPoints()).IsTangencyPoint())
++  {
++    // Fit the solved sections by chord length when the guide derivative is singular.
++    BRepBlend_AppSurf anApprox(3, 8, tolapp3d, 1.e-5, 0);
++    anApprox.SetContinuity(myConti);
++    anApprox.Perform(lin, Func, true);
++    if (anApprox.IsDone())
++    {
++      return StoreData(Data, anApprox, lin, S1, S2, Or, false, false, false, false, Reversed);
++    }
++  }
++
+   occ::handle<BRepBlend_AppFuncRst> TheFunc =
+     new (BRepBlend_AppFuncRst)(lin, Func, tolapp3d, 1.e-5);
+   BRepBlend_AppSurface approx(TheFunc,

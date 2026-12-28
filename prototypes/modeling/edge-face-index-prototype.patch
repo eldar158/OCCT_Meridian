@@ -1,0 +1,235 @@
+diff --git a/src/ModelingAlgorithms/TKBO/BOPAlgo/BOPAlgo_PaveFiller_6.cxx b/src/ModelingAlgorithms/TKBO/BOPAlgo/BOPAlgo_PaveFiller_6.cxx
+index 740610c0c..0ff035fb0 100644
+--- a/src/ModelingAlgorithms/TKBO/BOPAlgo/BOPAlgo_PaveFiller_6.cxx
++++ b/src/ModelingAlgorithms/TKBO/BOPAlgo/BOPAlgo_PaveFiller_6.cxx
+@@ -282,6 +282,67 @@ typedef NCollection_DynamicArray<BOPAlgo_FaceFace> BOPAlgo_VectorOfFaceFace;
+ 
+ //=================================================================================================
+ 
++static void AppendEdgeFacePoint(const BOPDS_InterfEF&              theInterference,
++                                const int                         theFace1,
++                                const int                         theFace2,
++                                const BOPDS_DS&                   theDS,
++                                IntTools_Context&                 theContext,
++                                NCollection_List<IntSurf_PntOn2S>& thePoints)
++{
++  const int          anOppositeIndex = theInterference.Index2();
++  const TopoDS_Edge& anEdge         = TopoDS::Edge(theDS.Shape(theInterference.Index1()));
++  const TopoDS_Face& anOppositeFace = TopoDS::Face(theDS.Shape(anOppositeIndex));
++  const int          aFaceIndex     = anOppositeIndex == theFace1 ? theFace2 : theFace1;
++  const TopoDS_Face& aFace          = TopoDS::Face(theDS.Shape(aFaceIndex));
++  const double       aParameter    = theInterference.CommonPart().VertexParameter1();
++
++  double aFirst, aLast;
++  const occ::handle<Geom_Curve>& aCurve = BRep_Tool::Curve(anEdge, aFirst, aLast);
++  const occ::handle<Geom2d_Curve> aPCurve = BRep_Tool::CurveOnSurface(anEdge, aFace, aFirst, aLast);
++  GeomAPI_ProjectPointOnSurf& anOppositeProjector = theContext.ProjPS(anOppositeFace);
++  gp_Pnt aPoint;
++  aCurve->D0(aParameter, aPoint);
++
++  double aU, aV, anOppositeU, anOppositeV;
++  if (!aPCurve.IsNull())
++  {
++    const gp_Pnt2d aUV = aPCurve->Value(aParameter);
++    anOppositeProjector.Perform(aPoint);
++    if (!anOppositeProjector.IsDone())
++    {
++      return;
++    }
++    aU = aUV.X();
++    aV = aUV.Y();
++    anOppositeProjector.LowerDistanceParameters(anOppositeU, anOppositeV);
++  }
++  else
++  {
++    GeomAPI_ProjectPointOnSurf& aProjector = theContext.ProjPS(aFace);
++    aProjector.Perform(aPoint);
++    anOppositeProjector.Perform(aPoint);
++    if (!aProjector.IsDone() || !anOppositeProjector.IsDone())
++    {
++      return;
++    }
++    aProjector.LowerDistanceParameters(aU, aV);
++    anOppositeProjector.LowerDistanceParameters(anOppositeU, anOppositeV);
++  }
++
++  IntSurf_PntOn2S aSeed;
++  if (aFaceIndex == theFace1)
++  {
++    aSeed.SetValue(aU, aV, anOppositeU, anOppositeV);
++  }
++  else
++  {
++    aSeed.SetValue(anOppositeU, anOppositeV, aU, aV);
++  }
++  thePoints.Append(aSeed);
++}
++
++//=================================================================================================
++
+ void BOPAlgo_PaveFiller::PerformFF(const Message_ProgressRange& theRange)
+ {
+   // Update face info for all Face/Face intersection pairs
+@@ -362,6 +423,29 @@ void BOPAlgo_PaveFiller::PerformFF(const Message_ProgressRange& theRange)
+     }
+   }
+ 
++  // Only edge/face interferences with either of the two faces can seed their
++  // intersection. Keep their original indices to preserve the seed order.
++  NCollection_DataMap<int, NCollection_List<int>> anEFByFace;
++  const NCollection_DynamicArray<BOPDS_InterfEF>& anEFs = myDS->InterfEF();
++  if (myGlue == BOPAlgo_GlueOff)
++  {
++    for (int anIndex = 0; anIndex < anEFs.Length(); ++anIndex)
++    {
++      const BOPDS_InterfEF& anEF = anEFs(anIndex);
++      if (!anEF.HasIndexNew())
++      {
++        continue;
++      }
++      const int aFace = anEF.Index2();
++      NCollection_List<int>* anIndices = anEFByFace.ChangeSeek(aFace);
++      if (!anIndices)
++      {
++        anIndices = anEFByFace.Bound(aFace, NCollection_List<int>());
++      }
++      anIndices->Append(anIndex);
++    }
++  }
++
+   // Prepare the pairs of faces for intersection
+   BOPAlgo_VectorOfFaceFace aVFaceFace;
+   myIterator->Initialize(TopAbs_FACE, TopAbs_FACE);
+@@ -505,9 +589,36 @@ void BOPAlgo_PaveFiller::PerformFF(const Message_ProgressRange& theRange)
+       aFaceFace.SetTolFF(aTolFF);
+       //
+       NCollection_List<IntSurf_PntOn2S> aListOfPnts;
+-      GetEFPnts(nF1, nF2, aListOfPnts);
+-      int aNbLP = aListOfPnts.Extent();
+-      if (aNbLP)
++      const NCollection_List<int>* anIndices1 = anEFByFace.Seek(nF1);
++      const NCollection_List<int>* anIndices2 = nF1 != nF2 ? anEFByFace.Seek(nF2) : nullptr;
++      if (anIndices1 || anIndices2)
++      {
++        NCollection_Map<int> aSubShapes;
++        GetFullShapeMap(nF1, aSubShapes);
++        GetFullShapeMap(nF2, aSubShapes);
++        NCollection_List<int>::Iterator anIt1, anIt2;
++        if (anIndices1)
++        {
++          anIt1.Initialize(*anIndices1);
++        }
++        if (anIndices2)
++        {
++          anIt2.Initialize(*anIndices2);
++        }
++        while (anIt1.More() || anIt2.More())
++        {
++          auto& anIt = !anIt2.More() || (anIt1.More() && anIt1.Value() < anIt2.Value())
++                         ? anIt1
++                         : anIt2;
++          const BOPDS_InterfEF& anEF = anEFs(anIt.Value());
++          if (aSubShapes.Contains(anEF.Index1()))
++          {
++            AppendEdgeFacePoint(anEF, nF1, nF2, *myDS, *myContext, aListOfPnts);
++          }
++          anIt.Next();
++        }
++      }
++      if (!aListOfPnts.IsEmpty())
+       {
+         aFaceFace.SetList(aListOfPnts);
+       }
+@@ -2618,80 +2729,20 @@ void BOPAlgo_PaveFiller::GetEFPnts(const int                          nF1,
+                                    const int                          nF2,
+                                    NCollection_List<IntSurf_PntOn2S>& aListOfPnts)
+ {
+-  int                  nE, nF, nFOpposite, aNbEFs, i;
+-  double               U1, U2, V1, V2, f, l;
+-  NCollection_Map<int> aMI;
+-  //
+-  // collect indexes of all shapes from nF1 and nF2.
+-  GetFullShapeMap(nF1, aMI);
+-  GetFullShapeMap(nF2, aMI);
+-  //
+-  NCollection_DynamicArray<BOPDS_InterfEF>& aEFs = myDS->InterfEF();
+-  aNbEFs                                         = aEFs.Length();
+-  //
+-  for (i = 0; i < aNbEFs; ++i)
++  NCollection_Map<int> aSubShapes;
++  GetFullShapeMap(nF1, aSubShapes);
++  GetFullShapeMap(nF2, aSubShapes);
++  const NCollection_DynamicArray<BOPDS_InterfEF>& anEFs = myDS->InterfEF();
++  for (int anIndex = 0; anIndex < anEFs.Length(); ++anIndex)
+   {
+-    const BOPDS_InterfEF& aEF = aEFs(i);
+-    if (aEF.HasIndexNew())
++    const BOPDS_InterfEF& anEF = anEFs(anIndex);
++    if (!anEF.HasIndexNew())
+     {
+-      aEF.Indices(nE, nFOpposite);
+-      if (aMI.Contains(nE) && aMI.Contains(nFOpposite))
+-      {
+-        const IntTools_CommonPrt& aCP        = aEF.CommonPart();
+-        double                    aPar       = aCP.VertexParameter1();
+-        const TopoDS_Edge&        aE         = (*(TopoDS_Edge*)(&myDS->Shape(nE)));
+-        const TopoDS_Face&        aFOpposite = (*(TopoDS_Face*)(&myDS->Shape(nFOpposite)));
+-        //
+-        const occ::handle<Geom_Curve>& aCurve = BRep_Tool::Curve(aE, f, l);
+-        //
+-        nF                                = (nFOpposite == nF1) ? nF2 : nF1;
+-        const TopoDS_Face&        aF      = (*(TopoDS_Face*)(&myDS->Shape(nF)));
+-        occ::handle<Geom2d_Curve> aPCurve = BRep_Tool::CurveOnSurface(aE, aF, f, l);
+-        //
+-        GeomAPI_ProjectPointOnSurf& aProj = myContext->ProjPS(aFOpposite);
+-        //
+-        gp_Pnt aPoint;
+-        aCurve->D0(aPar, aPoint);
+-        IntSurf_PntOn2S aPnt;
+-        if (!aPCurve.IsNull())
+-        {
+-          gp_Pnt2d aP2d = aPCurve->Value(aPar);
+-          aProj.Perform(aPoint);
+-          if (aProj.IsDone())
+-          {
+-            aProj.LowerDistanceParameters(U1, V1);
+-            if (nF == nF1)
+-            {
+-              aPnt.SetValue(aP2d.X(), aP2d.Y(), U1, V1);
+-            }
+-            else
+-            {
+-              aPnt.SetValue(U1, V1, aP2d.X(), aP2d.Y());
+-            }
+-            aListOfPnts.Append(aPnt);
+-          }
+-        }
+-        else
+-        {
+-          GeomAPI_ProjectPointOnSurf& aProj1 = myContext->ProjPS(aF);
+-          aProj1.Perform(aPoint);
+-          aProj.Perform(aPoint);
+-          if (aProj1.IsDone() && aProj.IsDone())
+-          {
+-            aProj1.LowerDistanceParameters(U1, V1);
+-            aProj.LowerDistanceParameters(U2, V2);
+-            if (nF == nF1)
+-            {
+-              aPnt.SetValue(U1, V1, U2, V2);
+-            }
+-            else
+-            {
+-              aPnt.SetValue(U2, V2, U1, V1);
+-            }
+-            aListOfPnts.Append(aPnt);
+-          }
+-        }
+-      }
++      continue;
++    }
++    if (aSubShapes.Contains(anEF.Index1()) && aSubShapes.Contains(anEF.Index2()))
++    {
++      AppendEdgeFacePoint(anEF, nF1, nF2, *myDS, *myContext, aListOfPnts);
+     }
+   }
+ }

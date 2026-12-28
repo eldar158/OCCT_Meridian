@@ -1,0 +1,75 @@
+diff --git a/src/ModelingAlgorithms/TKTopAlgo/BRepClass3d/BRepClass3d_SolidExplorer.cxx b/src/ModelingAlgorithms/TKTopAlgo/BRepClass3d/BRepClass3d_SolidExplorer.cxx
+--- a/src/ModelingAlgorithms/TKTopAlgo/BRepClass3d/BRepClass3d_SolidExplorer.cxx
++++ b/src/ModelingAlgorithms/TKTopAlgo/BRepClass3d/BRepClass3d_SolidExplorer.cxx
+@@ -47,6 +47,28 @@
+ 
+ namespace
+ {
++// Reuse the projection grid for successive classification rays aimed at the same face.
++struct FaceProjection
++{
++  explicit FaceProjection(const TopoDS_Face& theFace)
++      : Surface(BRep_Tool::Surface(theFace))
++  {
++    constexpr double aTolerance = Precision::PConfusion();
++    Extrema.SetFlag(Extrema_ExtFlag_MIN);
++    Extrema.SetAlgo(Extrema_ExtAlgo_Grad);
++    Extrema.Initialize(Surface,
++                       Surface.FirstUParameter(),
++                       Surface.LastUParameter(),
++                       Surface.FirstVParameter(),
++                       Surface.LastVParameter(),
++                       aTolerance,
++                       aTolerance);
++  }
++
++  GeomAdaptor_Surface Surface;
++  Extrema_ExtPS       Extrema;
++};
++
+ // Owns the per-face state and delays constructing the sampled surface until needed.
+ struct FaceIntersection
+ {
+@@ -73,10 +95,21 @@
+     return *Intersector;
+   }
+ 
++  Extrema_ExtPS& Project(const gp_Pnt& thePoint)
++  {
++    if (!Projection)
++    {
++      Projection.reset(new FaceProjection(Face));
++    }
++    Projection->Extrema.Perform(thePoint);
++    return Projection->Extrema;
++  }
++
+   TopoDS_Face                                Face;
+   Bnd_Box                                    Box;
+   bool                                       Restricted = true;
+   std::unique_ptr<IntCurvesFace_Intersector> Intersector;
++  std::unique_ptr<FaceProjection>           Projection;
+ };
+ } // namespace
+ 
+@@ -530,9 +563,6 @@
+ //=======================================================================
+ int BRepClass3d_SolidExplorer::OtherSegment(const gp_Pnt& P, gp_Lin& L, double& _Par)
+ {
+-  constexpr double TolU = Precision::PConfusion();
+-  const double     TolV = TolU;
+-
+   TopoDS_Face     face;
+   TopExp_Explorer faceexplorer;
+   gp_Pnt          APoint;
+@@ -611,8 +641,8 @@
+       _u = (U1 + U2) * 0.5;
+       _v = (V1 + V2) * 0.5;
+ 
+-      GeomAdaptor_Surface GA(BRep_Tool::Surface(face));
+-      Extrema_ExtPS       Ext(P, GA, TolU, TolV, Extrema_ExtFlag_MIN);
++      auto* anEntry = static_cast<FaceIntersection*>(myMapOfInter.Find(face));
++      const Extrema_ExtPS& Ext = anEntry->Project(P);
+       //
+       if (Ext.IsDone() && Ext.NbExt() > 0)
+       {

@@ -1,0 +1,54 @@
+diff --git a/src/ModelingAlgorithms/TKBO/BOPAlgo/BOPAlgo_Tools.cxx b/src/ModelingAlgorithms/TKBO/BOPAlgo/BOPAlgo_Tools.cxx
+index bdf607ae8..b80ec9ac2 100644
+--- a/src/ModelingAlgorithms/TKBO/BOPAlgo/BOPAlgo_Tools.cxx
++++ b/src/ModelingAlgorithms/TKBO/BOPAlgo/BOPAlgo_Tools.cxx
+@@ -1356,15 +1356,9 @@ void BOPAlgo_FillIn3DParts::Perform()
+   // 2. Fill maps of edges and faces of the solid
+ 
+   occ::handle<NCollection_BaseAllocator> anAlloc = new NCollection_IncAllocator;
+-  // Temporary allocator for per-iteration data in the classification loop.
+-  // Using separate allocator allows reclaiming memory via Reset() at each iteration,
+-  // preventing memory accumulation when processing many faces.
+-  occ::handle<NCollection_IncAllocator> aTmpAlloc = new NCollection_IncAllocator;
+-
+   BOPAlgo_VectorOfShapeBox& aVShapeBox = *myVShapeBox;
+ 
+-  NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> aMSE(1, anAlloc), aMSF(1, anAlloc);
+-  TopExp::MapShapes(mySolid, TopAbs_EDGE, aMSE);
++  NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> aMSF(1, anAlloc);
+   TopExp::MapShapes(mySolid, TopAbs_FACE, aMSF);
+ 
+   // Check if the Solid contains any faces
+@@ -1396,6 +1390,11 @@ void BOPAlgo_FillIn3DParts::Perform()
+   //    Store faces that are IN mySolid into <myInFaces>
+ 
+   int k, aNbFP = aIVec.Length();
++  if (aNbFP == 0)
++  {
++    return;
++  }
++
+   // Sort indices if necessary
+   if (aNbFP > 1)
+   {
+@@ -1416,6 +1415,10 @@ void BOPAlgo_FillIn3DParts::Perform()
+     return;
+   }
+ 
++  // The solid edge map is only needed when grouping faces for classification.
++  NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> aMSE(1, anAlloc);
++  TopExp::MapShapes(mySolid, TopAbs_EDGE, aMSE);
++
+   // Prepare EF map of faces to process for building connexity blocks
+   NCollection_IndexedDataMap<TopoDS_Shape, NCollection_List<TopoDS_Shape>, TopTools_ShapeMapHasher>
+     aMEFP(1, anAlloc);
+@@ -1437,7 +1440,8 @@ void BOPAlgo_FillIn3DParts::Perform()
+   // Fence map to avoid processing of the same faces twice
+   NCollection_Map<TopoDS_Shape, TopTools_ShapeMapHasher> aMFDone(1, anAlloc);
+ 
+-  // Per-iteration list for connexity block faces (uses temporary allocator)
++  // Reclaim the temporary allocations for each connexity block after processing it.
++  occ::handle<NCollection_IncAllocator> aTmpAlloc = new NCollection_IncAllocator;
+   NCollection_List<TopoDS_Shape> aLCBF(aTmpAlloc);
+ 
+   Message_ProgressScope aPSLoop(aPSOuter.Next(), nullptr, aNbFP);

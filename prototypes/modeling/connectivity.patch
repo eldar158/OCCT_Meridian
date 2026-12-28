@@ -1,0 +1,162 @@
+diff --git a/src/ModelingAlgorithms/TKBO/BOPTools/BOPTools_AlgoTools.cxx b/src/ModelingAlgorithms/TKBO/BOPTools/BOPTools_AlgoTools.cxx
+index e6e3bb5df..3a158e498 100644
+--- a/src/ModelingAlgorithms/TKBO/BOPTools/BOPTools_AlgoTools.cxx
++++ b/src/ModelingAlgorithms/TKBO/BOPTools/BOPTools_AlgoTools.cxx
+@@ -64,6 +64,7 @@
+ #include <NCollection_Map.hxx>
+ #include <Message_Report.hxx>
+ #include <algorithm>
++#include <vector>
+ 
+ //
+ static double AngleWithRef(const gp_Dir& theD1, const gp_Dir& theD2, const gp_Dir& theDRef);
+@@ -184,11 +185,149 @@ void BOPTools_AlgoTools::MakeConnexityBlocks(const TopoDS_Shape&             the
+ 
+ //=================================================================================================
+ 
++// Build the same blocks in breadth-first order, using integer incidences so the
++// topology of each element is explored only once.
++static void makeBlocksFromElements(const NCollection_List<TopoDS_Shape>& theShapes,
++                                   const TopAbs_ShapeEnum                 theConnectionType,
++                                   NCollection_List<BOPTools_ConnexityBlock>& theBlocks)
++{
++  struct Connection
++  {
++    int  First   = -1;
++    int  Last    = -1;
++    int  Count   = 0;
++    bool Visited = false;
++  };
++
++  struct Incidence
++  {
++    int ConnectionIndex;
++    int ElementIndex;
++    int NextInConnection = -1;
++  };
++
++  struct Element
++  {
++    int  FirstIncidence;
++    bool Repeated = false;
++    bool Visited  = false;
++  };
++
++  NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> anElements(theShapes.Extent());
++  NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> aConnections;
++  std::vector<Element>                                        anElementData;
++  std::vector<Connection>                                     aConnectionData;
++  std::vector<Incidence>                                      anIncidences;
++  anElementData.reserve(theShapes.Extent());
++  anIncidences.reserve(2 * size_t(theShapes.Extent()));
++
++  for (const TopoDS_Shape& aShape : theShapes)
++  {
++    const int anElementIndex = anElements.Add(aShape) - 1;
++    if (anElementIndex < static_cast<int>(anElementData.size()))
++    {
++      anElementData[anElementIndex].Repeated = true;
++      continue;
++    }
++    // Match the flag set when the original implementation added this child to a compound.
++    aShape.TShape()->Free(false);
++    anElementData.push_back({static_cast<int>(anIncidences.size())});
++    for (TopExp_Explorer anExp(aShape, theConnectionType); anExp.More(); anExp.Next())
++    {
++      const int aConnectionIndex = aConnections.Add(anExp.Current()) - 1;
++      if (aConnectionIndex == static_cast<int>(aConnectionData.size()))
++      {
++        aConnectionData.emplace_back();
++      }
++      Connection& aConnection = aConnectionData[aConnectionIndex];
++      const int   anIndex      = static_cast<int>(anIncidences.size());
++      if (aConnection.Last >= 0)
++      {
++        anIncidences[aConnection.Last].NextInConnection = anIndex;
++      }
++      else
++      {
++        aConnection.First = anIndex;
++      }
++      aConnection.Last = anIndex;
++      ++aConnection.Count;
++      anIncidences.push_back({aConnectionIndex, anElementIndex});
++    }
++  }
++  // Sentinel for the end of the final element's incidence range.
++  anElementData.push_back({static_cast<int>(anIncidences.size())});
++
++  std::vector<int> aPending;
++  for (int aStart = 0; aStart < anElements.Extent(); ++aStart)
++  {
++    if (anElementData[aStart].Visited)
++    {
++      continue;
++    }
++    aPending.clear();
++    aPending.push_back(aStart);
++    anElementData[aStart].Visited = true;
++    BOPTools_ConnexityBlock&         aBlock = theBlocks.EmplaceAppend();
++    NCollection_List<TopoDS_Shape>& aBlockShapes = aBlock.ChangeShapes();
++    bool                            isRegular    = true;
++    for (size_t aPos = 0; aPos < aPending.size(); ++aPos)
++    {
++      const int    anElementIndex = aPending[aPos];
++      const Element& anElement    = anElementData[anElementIndex];
++      const TopoDS_Shape& aShape   = anElements(anElementIndex + 1);
++      if (anElement.Repeated)
++      {
++        aBlockShapes.Append(aShape.Oriented(TopAbs_FORWARD));
++        aBlockShapes.Append(aShape.Oriented(TopAbs_REVERSED));
++        isRegular = false;
++      }
++      else
++      {
++        aBlockShapes.Append(aShape);
++      }
++      const int anEnd = anElementData[anElementIndex + 1].FirstIncidence;
++      for (int anIndex = anElement.FirstIncidence; anIndex < anEnd; ++anIndex)
++      {
++        Connection& aConnection = aConnectionData[anIncidences[anIndex].ConnectionIndex];
++        if (aConnection.Visited)
++        {
++          continue;
++        }
++        aConnection.Visited = true;
++        isRegular = isRegular && aConnection.Count == 2;
++        for (int aNext = aConnection.First; aNext >= 0;
++             aNext = anIncidences[aNext].NextInConnection)
++        {
++          const int aNeighbor = anIncidences[aNext].ElementIndex;
++          if (!anElementData[aNeighbor].Visited)
++          {
++            anElementData[aNeighbor].Visited = true;
++            aPending.push_back(aNeighbor);
++          }
++        }
++      }
++    }
++    aBlock.SetRegular(isRegular);
++  }
++}
++
++//=================================================================================================
++
+ void BOPTools_AlgoTools::MakeConnexityBlocks(const NCollection_List<TopoDS_Shape>& theLS,
+                                              const TopAbs_ShapeEnum theConnectionType,
+                                              const TopAbs_ShapeEnum theElementType,
+                                              NCollection_List<BOPTools_ConnexityBlock>& theLCB)
+ {
++  if (((theConnectionType == TopAbs_VERTEX && theElementType == TopAbs_EDGE)
++       || (theConnectionType == TopAbs_EDGE && theElementType == TopAbs_FACE))
++      && std::all_of(theLS.begin(), theLS.end(), [theElementType](const TopoDS_Shape& theShape) {
++           return !theShape.IsNull() && theShape.ShapeType() == theElementType;
++         }))
++  {
++    makeBlocksFromElements(theLS, theConnectionType, theLCB);
++    return;
++  }
++
+   BRep_Builder aBB;
+   // Make connexity blocks from start elements
+   TopoDS_Compound aCStart;

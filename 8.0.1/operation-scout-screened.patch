@@ -1,0 +1,582 @@
+diff --git a/src/ModelingAlgorithms/TKHLR/HLRBRep/HLRBRep_Data.cxx b/src/ModelingAlgorithms/TKHLR/HLRBRep/HLRBRep_Data.cxx
+index e682fe0ebdc03c6b84949dd68f41c5c8d276856d..42aa281a01a0dc014c41604e2acbf107308d2391 100644
+--- a/src/ModelingAlgorithms/TKHLR/HLRBRep/HLRBRep_Data.cxx
++++ b/src/ModelingAlgorithms/TKHLR/HLRBRep/HLRBRep_Data.cxx
+@@ -17,6 +17,9 @@
+ // #define No_Standard_OutOfRange
+ 
+ #include <BRepTopAdaptor_Tool.hxx>
++#include <Bnd_Box2d.hxx>
++#include <NCollection_UBTreeFiller.hxx>
++#include <algorithm>
+ #include <BRepTopAdaptor_TopolTool.hxx>
+ #include <ElCLib.hxx>
+ #include <Geom2d_Curve.hxx>
+@@ -74,9 +77,42 @@ static long unsigned Mask32[32] = {
+ 
+ static const int SIZEUV = 8;
+ 
++namespace
++{
++using EdgeTree = NCollection_UBTree<int, Bnd_Box2d>;
++
++Bnd_Box2d projectedBox(const HLRAlgo_EdgesBlock::MinMaxIndices& theBounds)
++{
++  // The two 15-bit lanes of the first word are orthogonal projected axes.
++  Bnd_Box2d aBox;
++  aBox.Update(theBounds.Min[0] >> 16, theBounds.Min[0] & 0x7fff,
++              theBounds.Max[0] >> 16, theBounds.Max[0] & 0x7fff);
++  return aBox;
++}
++
++class EdgeSelector : public EdgeTree::Selector
++{
++public:
++  EdgeSelector(const Bnd_Box2d& theBox, NCollection_Array1<int>& theIds)
++      : Box(theBox), Ids(theIds) {}
++  bool Reject(const Bnd_Box2d& theBox) const override { return Box.IsOut(theBox); }
++  bool Accept(const int& theId) override
++  {
++    Ids(++Count) = theId;
++    return true;
++  }
++  int Count = 0;
++
++private:
++  Bnd_Box2d Box;
++  NCollection_Array1<int>& Ids;
++};
++}
++
+ class TableauRejection
+ {
+ public:
++  EdgeTree ProjectedEdges;
+   // clang-format off
+   double **UV;               //-- UV[i][j]     contient le param (U sur Ci) de l intersection de Ci avec C(IndUV[j])
+   // clang-format on
+@@ -1015,6 +1051,18 @@ void HLRBRep_Data::InitBoundSort(const HLRAlgo_EdgesBlock::MinMaxIndices& MinMax
+       }
+     }
+   }
++  auto& aTree = static_cast<TableauRejection*>(myReject)->ProjectedEdges;
++  aTree.Clear();
++  if (myNbrSortEd >= 256)
++  {
++    NCollection_UBTreeFiller<int, Bnd_Box2d> aFiller(aTree);
++    for (int i = 1; i <= myNbrSortEd; ++i)
++    {
++      const int anEdge = myEdgeIndices(i);
++      aFiller.Add(anEdge, projectedBox(myEData(anEdge).MinMax()));
++    }
++    aFiller.Fill();
++  }
+ }
+ 
+ //=================================================================================================
+@@ -1032,6 +1080,17 @@ void HLRBRep_Data::InitEdge(
+   iFaceBack   = iFaceData->Back();
+   iFaceSimp   = iFaceData->Simple();
+   iFaceMinMax = &iFaceData->Wires()->MinMax();
++  auto& aTree = static_cast<TableauRejection*>(myReject)->ProjectedEdges;
++  if (!aTree.IsEmpty())
++  {
++    EdgeSelector aSelector(projectedBox(*iFaceMinMax), myEdgeIndices);
++    aTree.Select(aSelector);
++    myNbrSortEd = aSelector.Count;
++    if (myNbrSortEd > 1)
++    {
++      std::sort(&myEdgeIndices(1), &myEdgeIndices(myNbrSortEd) + 1);
++    }
++  }
+   iFaceType   = iFaceGeom->GetType();
+   iFaceTest   = !iFaceSimp;
+   mySLProps.SetSurface(iFaceGeom);
+diff --git a/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_BaseMeshAlgo.cxx b/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_BaseMeshAlgo.cxx
+index 97b0eaefe2df4363b07f730d0364aac057687566..9a8274b313f94f2f6e9b2bcfad419abd43a7fe17 100644
+--- a/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_BaseMeshAlgo.cxx
++++ b/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_BaseMeshAlgo.cxx
+@@ -44,7 +44,19 @@ void BRepMesh_BaseMeshAlgo::Perform(const IMeshData::IFaceHandle& theDFace,
+ 
+     myDFace      = theDFace;
+     myParameters = theParameters;
+-    myAllocator  = new NCollection_IncAllocator(IMeshData::MEMORY_BLOCK_SIZE_HUGE);
++    bool isSmallFace = theDFace->WiresNb() == 1;
++    if (isSmallFace)
++    {
++      const IMeshData::IWireHandle& aWire = theDFace->GetWire(0);
++      size_t aNbPoints = 0;
++      for (int i = 0; i < aWire->EdgesNb() && aNbPoints <= 32; ++i)
++      {
++        aNbPoints += aWire->GetEdge(i)->GetCurve()->ParametersNb();
++      }
++      isSmallFace = aNbPoints <= 32;
++    }
++    myAllocator = isSmallFace ? new NCollection_IncAllocator
++                              : new NCollection_IncAllocator(IMeshData::MEMORY_BLOCK_SIZE_HUGE);
+     myStructure  = new BRepMesh_DataStructureOfDelaun(myAllocator);
+     myNodesMap   = new VectorOfPnt(256, myAllocator);
+     myUsedNodes  = new DMapOfIntegerInteger(1, myAllocator);
+diff --git a/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_Delaun.cxx b/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_Delaun.cxx
+index faaa1abff77066507da108192364d92b40a77fa2..53010db742a9bdf592d8ac25923b42063a263dda 100644
+--- a/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_Delaun.cxx
++++ b/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_Delaun.cxx
+@@ -142,6 +142,17 @@ public:
+ private:
+   NCollection_LinearVector<Frame> myFrames; // Container of frames.
+ };
++// Small faces need only a few temporary nodes and links. Use the normal
++// growing allocator for them and keep the large blocks for larger meshes.
++static occ::handle<NCollection_IncAllocator> scratchAllocator(const int theNbNodes)
++{
++  if (theNbNodes <= 32)
++  {
++    return new NCollection_IncAllocator;
++  }
++  return new NCollection_IncAllocator(IMeshData::MEMORY_BLOCK_SIZE_HUGE);
++}
++
+ } // anonymous namespace
+ 
+ //=================================================================================================
+@@ -166,8 +177,7 @@ BRepMesh_Delaun::BRepMesh_Delaun(const occ::handle<BRepMesh_DataStructureOfDelau
+ // purpose  : Creates the triangulation with an empty Mesh data structure
+ //=======================================================================
+ BRepMesh_Delaun::BRepMesh_Delaun(IMeshData::Array1OfVertexOfDelaun& theVertices)
+-    : myCircles(theVertices.Length(),
+-                new NCollection_IncAllocator(IMeshData::MEMORY_BLOCK_SIZE_HUGE)),
++    : myCircles(theVertices.Length(), scratchAllocator(theVertices.Length())),
+       mySupVert(3),
+       myInitCircles(false)
+ {
+@@ -187,8 +197,7 @@ BRepMesh_Delaun::BRepMesh_Delaun(IMeshData::Array1OfVertexOfDelaun& theVertices)
+ BRepMesh_Delaun::BRepMesh_Delaun(const occ::handle<BRepMesh_DataStructureOfDelaun>& theOldMesh,
+                                  IMeshData::Array1OfVertexOfDelaun&                 theVertices)
+     : myMeshData(theOldMesh),
+-      myCircles(theVertices.Length(),
+-                new NCollection_IncAllocator(IMeshData::MEMORY_BLOCK_SIZE_HUGE)),
++      myCircles(theVertices.Length(), scratchAllocator(theVertices.Length())),
+       mySupVert(3),
+       myInitCircles(false)
+ {
+@@ -205,8 +214,7 @@ BRepMesh_Delaun::BRepMesh_Delaun(const occ::handle<BRepMesh_DataStructureOfDelau
+ BRepMesh_Delaun::BRepMesh_Delaun(const occ::handle<BRepMesh_DataStructureOfDelaun>& theOldMesh,
+                                  IMeshData::VectorOfInteger& theVertexIndices)
+     : myMeshData(theOldMesh),
+-      myCircles(theVertexIndices.Length(),
+-                new NCollection_IncAllocator(IMeshData::MEMORY_BLOCK_SIZE_HUGE)),
++      myCircles(theVertexIndices.Length(), scratchAllocator(theVertexIndices.Length())),
+       mySupVert(3),
+       myInitCircles(false)
+ {
+@@ -222,8 +230,7 @@ BRepMesh_Delaun::BRepMesh_Delaun(const occ::handle<BRepMesh_DataStructureOfDelau
+                                  const int                   theCellsCountU,
+                                  const int                   theCellsCountV)
+     : myMeshData(theOldMesh),
+-      myCircles(theVertexIndices.Length(),
+-                new NCollection_IncAllocator(IMeshData::MEMORY_BLOCK_SIZE_HUGE)),
++      myCircles(theVertexIndices.Length(), scratchAllocator(theVertexIndices.Length())),
+       mySupVert(3),
+       myInitCircles(false)
+ {
+@@ -412,8 +419,7 @@ void BRepMesh_Delaun::deleteTriangle(const int                       theIndex,
+ void BRepMesh_Delaun::compute(IMeshData::VectorOfInteger& theVertexIndexes)
+ {
+   // Insertion of edges of super triangles in the list of free edges:
+-  occ::handle<NCollection_IncAllocator> aAllocator =
+-    new NCollection_IncAllocator(IMeshData::MEMORY_BLOCK_SIZE_HUGE);
++  occ::handle<NCollection_IncAllocator> aAllocator = scratchAllocator(myMeshData->NbNodes());
+ 
+   IMeshData::MapOfIntegerInteger aLoopEdges(10, aAllocator);
+   const int (&e)[3] = mySupTrian.myEdges;
+@@ -439,8 +445,7 @@ void BRepMesh_Delaun::compute(IMeshData::VectorOfInteger& theVertexIndexes)
+ 
+ void BRepMesh_Delaun::RemoveAuxElements()
+ {
+-  occ::handle<NCollection_IncAllocator> aAllocator =
+-    new NCollection_IncAllocator(IMeshData::MEMORY_BLOCK_SIZE_HUGE);
++  occ::handle<NCollection_IncAllocator> aAllocator = scratchAllocator(myMeshData->NbNodes());
+ 
+   IMeshData::MapOfIntegerInteger aLoopEdges(10, aAllocator);
+ 
+@@ -613,8 +618,7 @@ void BRepMesh_Delaun::createTriangles(const int                       theVertexI
+ void BRepMesh_Delaun::createTrianglesOnNewVertices(IMeshData::VectorOfInteger&  theVertexIndexes,
+                                                    const Message_ProgressRange& theRange)
+ {
+-  occ::handle<NCollection_IncAllocator> aAllocator =
+-    new NCollection_IncAllocator(IMeshData::MEMORY_BLOCK_SIZE_HUGE);
++  occ::handle<NCollection_IncAllocator> aAllocator = scratchAllocator(myMeshData->NbNodes());
+ 
+   double aTolU, aTolV;
+   myMeshData->Data()->GetTolerance(aTolU, aTolV);
+@@ -814,8 +818,7 @@ bool BRepMesh_Delaun::isBoundToFrontier(const int theRefNodeId, const int theRef
+ //=======================================================================
+ void BRepMesh_Delaun::cleanupMesh()
+ {
+-  occ::handle<NCollection_IncAllocator> aAllocator =
+-    new NCollection_IncAllocator(IMeshData::MEMORY_BLOCK_SIZE_HUGE);
++  occ::handle<NCollection_IncAllocator> aAllocator = scratchAllocator(myMeshData->NbNodes());
+ 
+   for (;;)
+   {
+@@ -945,8 +948,7 @@ void BRepMesh_Delaun::frontierAdjust()
+ {
+   Handle(IMeshData::MapOfInteger) aFrontier = Frontier();
+ 
+-  occ::handle<NCollection_IncAllocator> aAllocator =
+-    new NCollection_IncAllocator(IMeshData::MEMORY_BLOCK_SIZE_HUGE);
++  occ::handle<NCollection_IncAllocator> aAllocator = scratchAllocator(myMeshData->NbNodes());
+ 
+   IMeshData::VectorOfInteger      aFailedFrontiers(256, aAllocator);
+   IMeshData::MapOfIntegerInteger  aLoopEdges(10, aAllocator);
+@@ -1410,8 +1412,7 @@ void BRepMesh_Delaun::cleanupPolygon(const IMeshData::SequenceOfInteger& thePoly
+     return;
+   }
+ 
+-  occ::handle<NCollection_IncAllocator> aAllocator =
+-    new NCollection_IncAllocator(IMeshData::MEMORY_BLOCK_SIZE_HUGE);
++  occ::handle<NCollection_IncAllocator> aAllocator = scratchAllocator(myMeshData->NbNodes());
+ 
+   IMeshData::MapOfIntegerInteger aLoopEdges(10, aAllocator);
+   IMeshData::MapOfInteger        anIgnoredEdges;
+diff --git a/src/ModelingAlgorithms/TKShHealing/ShapeFix/ShapeFix_Shell.cxx b/src/ModelingAlgorithms/TKShHealing/ShapeFix/ShapeFix_Shell.cxx
+index 0a97fb36c13d571b6362f7b28ac266c623919a20..8d208599cc4f8c93fabcacd8c359276081898f70 100644
+--- a/src/ModelingAlgorithms/TKShHealing/ShapeFix/ShapeFix_Shell.cxx
++++ b/src/ModelingAlgorithms/TKShHealing/ShapeFix/ShapeFix_Shell.cxx
+@@ -407,15 +407,15 @@ static bool GetShells(
+ 
+   NCollection_Sequence<TopoDS_Shape> aProcessingFaces = std::move(aConnectedGroups.First());
+ 
+-  TempProcessedEdges aTempProcessedEdges(static_cast<int>(aNumberOfEdges));
+   for (; aFaceIdx <= aProcessingFaces.Length(); aFaceIdx++)
+   {
+-    aTempProcessedEdges.Clear();
+-
+     int         aBadOrientationCount = 0, aGoodOrientationCount = 0;
+     TopoDS_Face F1 = TopoDS::Face(aProcessingFaces.Value(aFaceIdx));
+     // Get edges of the face
+     const NCollection_Array1<TopoDS_Edge>& aFaceEdgesArray = aFaceEdges.FindFromKey(F1);
++    // These edges belong to just this face. Traversing shell-sized hash
++    // tables for every face makes orientation repair quadratic on large shells.
++    TempProcessedEdges aTempProcessedEdges(aFaceEdgesArray.Length());
+ 
+     for (int anEdgeInd = aFaceEdgesArray.Lower(); anEdgeInd <= aFaceEdgesArray.Upper(); ++anEdgeInd)
+     {
+diff --git a/src/ModelingAlgorithms/TKTopAlgo/BRepBuilderAPI/BRepBuilderAPI_MakeShapeOnMesh.cxx b/src/ModelingAlgorithms/TKTopAlgo/BRepBuilderAPI/BRepBuilderAPI_MakeShapeOnMesh.cxx
+index 3adbfdf54b64f550560d4a057b5918de22067eab..b26b92245b114e1138154a816499dcf0dad8a020 100644
+--- a/src/ModelingAlgorithms/TKTopAlgo/BRepBuilderAPI/BRepBuilderAPI_MakeShapeOnMesh.cxx
++++ b/src/ModelingAlgorithms/TKTopAlgo/BRepBuilderAPI/BRepBuilderAPI_MakeShapeOnMesh.cxx
+@@ -255,7 +255,18 @@ void BRepBuilderAPI_MakeShapeOnMesh::Build(const Message_ProgressRange& theRange
+     const gp_Dir aNorm(aN);
+     gp_Pln       aPln(myMesh->Node(anIdx[0]), aNorm);
+ 
+-    BRepBuilderAPI_MakeFace aFaceMaker(aPln, aWire);
++    // The plane normal was built from the directed edges of this triangle.
++    // Checking the winding again is only necessary when rounding or the
++    // vertex tolerance could make the projected triangle ambiguous.
++    const gp_Pnt aP1 = myMesh->Node(anIdx[0]);
++    const gp_Pnt aP2 = myMesh->Node(anIdx[1]);
++    const gp_Pnt aP3 = myMesh->Node(anIdx[2]);
++    const double aMaxLength = std::max({aP1.Distance(aP2), aP2.Distance(aP3), aP3.Distance(aP1)});
++    const double aCoordScale = std::max({aP1.XYZ().Modulus(), aP2.XYZ().Modulus(), aP3.XYZ().Modulus()});
++    const double aMinHeight = std::max(Precision::Confusion(), Epsilon(aCoordScale)) * 64.0;
++    const double aTwiceArea = gp_Vec(aP1, aP2).Crossed(gp_Vec(aP1, aP3)).Magnitude();
++    const bool checkWinding = !(aTwiceArea > aMaxLength * aMinHeight);
++    BRepBuilderAPI_MakeFace aFaceMaker(aPln, aWire, checkWinding);
+     const TopoDS_Face&      aFace = aFaceMaker.Face();
+ 
+     aBB.Add(aResult, aFace);
+diff --git a/src/ModelingAlgorithms/TKTopAlgo/BRepCheck/BRepCheck_Face.cxx b/src/ModelingAlgorithms/TKTopAlgo/BRepCheck/BRepCheck_Face.cxx
+index f91bcbe1368914b57b51388c1cca8d6aa9f2d7b1..39a250487876bdc4a46d1e035eab318adc9e4adc 100644
+--- a/src/ModelingAlgorithms/TKTopAlgo/BRepCheck/BRepCheck_Face.cxx
++++ b/src/ModelingAlgorithms/TKTopAlgo/BRepCheck/BRepCheck_Face.cxx
+@@ -724,6 +724,11 @@ static bool Intersect(const TopoDS_Wire&         wir1,
+       const TopoDS_Edge& edg2 = TopoDS::Edge(exp2.Current());
+       if (!edg1.IsSame(edg2))
+       {
++        const Bnd_Box2d* aCachedBox = theMapEdgeBox.Seek(edg2);
++        if (aCachedBox != nullptr && !aCachedBox->IsVoid() && Box1.IsOut(*aCachedBox))
++        {
++          continue;
++        }
+         // cur2.Initialize(edg2,F);
+         C2.Load(BRep_Tool::CurveOnSurface(edg2, F, first2, last2));
+         // To avoid exception in Segment if C2 is BSpline - IFV
+@@ -737,9 +742,9 @@ static bool Intersect(const TopoDS_Wire&         wir1,
+         }
+ 
+         Box2.SetVoid();
+-        if (theMapEdgeBox.IsBound(edg2))
++        if (aCachedBox != nullptr)
+         {
+-          Box2 = theMapEdgeBox(edg2);
++          Box2 = *aCachedBox;
+         }
+         if (Box2.IsVoid())
+         {
+diff --git a/src/ModelingAlgorithms/TKTopAlgo/BRepExtrema/BRepExtrema_DistShapeShape.cxx b/src/ModelingAlgorithms/TKTopAlgo/BRepExtrema/BRepExtrema_DistShapeShape.cxx
+index ff87906d2b92376079f8695f6f59bf0ccc24ea17..433f3d034d82a4169984d75a4415568880b092ad 100644
+--- a/src/ModelingAlgorithms/TKTopAlgo/BRepExtrema/BRepExtrema_DistShapeShape.cxx
++++ b/src/ModelingAlgorithms/TKTopAlgo/BRepExtrema/BRepExtrema_DistShapeShape.cxx
+@@ -715,6 +715,12 @@ struct TreatmentFunctor
+     Message_ProgressScope       aScope(Ranges[theIndex],
+                                  nullptr,
+                                  ArrayOfArrays->Value(theIndex).Length());
++    // A previous band may have found a vertex inside the solid. Constructing
++    // the classifier prepares every face even if there are no points to test.
++    if (IsDone->load(std::memory_order_acquire) || !aScope.More())
++    {
++      return;
++    }
+     BRepClass3d_SolidClassifier aClassifier(Shape);
+ 
+     for (int i = 0; i < ArrayOfArrays->Value(theIndex).Length(); i++)
+diff --git a/src/ModelingData/TKBRep/BRep/BRep_Tool.cxx b/src/ModelingData/TKBRep/BRep/BRep_Tool.cxx
+index bb1b1bfde72befc626086b747f41801570bcf546..c2ceeeb4591a0b22a10d98e95b2580c3e489dd9a 100644
+--- a/src/ModelingData/TKBRep/BRep/BRep_Tool.cxx
++++ b/src/ModelingData/TKBRep/BRep/BRep_Tool.cxx
+@@ -27,9 +27,11 @@
+ #include <BRep_TVertex.hxx>
+ #include <ElSLib.hxx>
+ #include <Geom2d_Curve.hxx>
++#include <Geom2d_Line.hxx>
+ #include <Geom2d_TrimmedCurve.hxx>
+ #include <Geom2dAdaptor.hxx>
+ #include <Geom_Curve.hxx>
++#include <Geom_Line.hxx>
+ #include <Geom_OffsetSurface.hxx>
+ #include <Geom_Plane.hxx>
+ #include <Geom_RectangularTrimmedSurface.hxx>
+@@ -47,6 +49,7 @@
+ #include <Poly_Triangulation.hxx>
+ #include <Precision.hxx>
+ #include <ProjLib_ProjectedCurve.hxx>
++#include <ProjLib_Plane.hxx>
+ #include <Standard_NoSuchObject.hxx>
+ #include <Standard_NullObject.hxx>
+ #include <TopExp.hxx>
+@@ -466,6 +469,26 @@ occ::handle<Geom2d_Curve> BRep_Tool::CurveOnPlane(const TopoDS_Edge&
+     return nullPCurve;
+   }
+ 
++  if (C3D->DynamicType() == STANDARD_TYPE(Geom_Line) && f < l)
++  {
++    const gp_Lin aLine = static_cast<const Geom_Line*>(C3D.get())->Lin();
++    const gp_Dir& aNormal = GP->Position().Direction();
++    const gp_Vec aZ(aNormal);
++    const gp_Vec aDir(aLine.Direction());
++    const double aDenom = aNormal * aZ;
++    const gp_Vec aProjected = aDir - ((aDir * aZ) / aDenom) * aNormal;
++    // Match the parameter-preserving line branch of ProjLib_ProjectOnPlane.
++    // Oblique and orthogonal lines still need the general spline projection.
++    if (std::abs(aProjected.Magnitude() - 1.) < Precision::Confusion())
++    {
++      const gp_Vec aToOrigin(aLine.Location(), GP->Position().Location());
++      const double aShift = (aToOrigin * aZ) / (aNormal * aNormal);
++      const gp_Pnt aPoint(aLine.Location().XYZ() + aShift * aNormal.XYZ());
++      const ProjLib_Plane aProjection(GP->Pln(), gp_Lin(aPoint, gp_Dir(aProjected)));
++      return new Geom2d_Line(aProjection.Line());
++    }
++  }
++
+   occ::handle<Geom_TrimmedCurve> aTrimmedCurve = new Geom_TrimmedCurve(C3D, f, l, true, false);
+ 
+   // Perform projection
+diff --git a/src/ModelingData/TKBRep/BRepTools/BRepTools_Quilt.cxx b/src/ModelingData/TKBRep/BRepTools/BRepTools_Quilt.cxx
+index c6a0f3d8940f177f808aae52ae8a2ed453c0b5d0..0b7ae4b4da5b84d477e46971ab97fd6a1597d077 100644
+--- a/src/ModelingData/TKBRep/BRepTools/BRepTools_Quilt.cxx
++++ b/src/ModelingData/TKBRep/BRepTools/BRepTools_Quilt.cxx
+@@ -382,13 +382,17 @@ TopoDS_Shape BRepTools_Quilt::Shells() const
+ 
+   // In the Map M the Shell is bound with the relative orientation of E
+   // in the shell
+-  // In the map MF we binb the face to its shell.
+-  // In the Map MF the Shell is bound with the relative orientation of F
+-  // in the shell
+ 
+-  NCollection_DataMap<TopoDS_Shape, TopoDS_Shape, TopTools_ShapeMapHasher> M, MF;
+-  BRep_Builder                                                             B;
+-  TopoDS_Compound                                                          result;
++  NCollection_DataMap<TopoDS_Shape, TopoDS_Shape, TopTools_ShapeMapHasher> M;
++  BRep_Builder B;
++  TopoDS_Compound result;
++
++  struct ShellWork
++  {
++    NCollection_List<TopoDS_Shape> Faces;
++    NCollection_Map<TopoDS_Shape, TopTools_ShapeMapHasher> FreeEdges;
++  };
++  NCollection_DataMap<TopoDS_Shape, ShellWork, TopTools_ShapeMapHasher> aShellWork;
+ 
+   B.MakeCompound(result);
+ 
+@@ -412,6 +416,7 @@ TopoDS_Shape BRepTools_Quilt::Shells() const
+ 
+       TopoDS_Shell       SH;
+       TopAbs_Orientation NewO;
++      TopAbs_Orientation aFaceOri = Shape.Orientation();
+ 
+       TopExp_Explorer itf1(Shape, TopAbs_EDGE);
+       for (; itf1.More(); itf1.Next())
+@@ -429,7 +434,7 @@ TopoDS_Shape BRepTools_Quilt::Shells() const
+             NewO = Shape.Orientation();
+           }
+ 
+-          MF.Bind(Shape, SH.Oriented(NewO));
++          aFaceOri = NewO;
+           break;
+         }
+       }
+@@ -438,16 +443,13 @@ TopoDS_Shape BRepTools_Quilt::Shells() const
+       {
+         // Create a new shell, closed. Add it to the result.
+         B.MakeShell(SH);
++        aShellWork.Bind(SH, ShellWork());
+         SH.Closed(true);
+         B.Add(result, SH);
+-        MF.Bind(Shape, SH.Oriented(Shape.Orientation()));
+       }
+ 
+-      // Add the face to the shell
+-      SH.Free(true);
+-      //      B.Add(SH.Oriented(TopAbs_FORWARD), F .Oriented(MF(F).Orientation()));
+-      TopoDS_Shape arefShape = SH.Oriented(TopAbs_FORWARD);
+-      B.Add(arefShape, Shape.Oriented(MF(Shape).Orientation()));
++      ShellWork& aWork = aShellWork.ChangeFind(SH);
++      aWork.Faces.Append(Shape.Oriented(aFaceOri));
+ 
+       TopExp_Explorer itf(Shape.Oriented(TopAbs_FORWARD), TopAbs_EDGE);
+ 
+@@ -463,7 +465,7 @@ TopoDS_Shape BRepTools_Quilt::Shells() const
+             // Fuse the old shell with the new one
+             // Compare the orientation of E in SH and in oldshell.
+             TopAbs_Orientation anOrien = E.Orientation();
+-            if (MF(Shape).Orientation() == TopAbs_REVERSED)
++            if (aFaceOri == TopAbs_REVERSED)
+             {
+               anOrien = TopAbs::Reverse(anOrien);
+             }
+@@ -471,61 +473,31 @@ TopoDS_Shape BRepTools_Quilt::Shells() const
+             bool Rev = (anOrien == oldShell.Orientation());
+             // if rev = True oldShell has to be reversed.
+ 
+-            // Add the faces of oldShell in SH.
+-            for (TopoDS_Iterator its(oldShell); its.More(); its.Next())
++            ShellWork& anOldWork = aShellWork.ChangeFind(oldShell);
++            if (Rev)
+             {
+-              const TopoDS_Face  Fo = TopoDS::Face(its.Value());
+-              TopAbs_Orientation NewOFo;
+-              // update the orientation of Fo in SH.
+-              if (Rev)
++              for (NCollection_List<TopoDS_Shape>::Iterator it(anOldWork.Faces); it.More(); it.Next())
+               {
+-                NewOFo = TopAbs::Reverse(MF(Fo).Orientation());
++                it.ChangeValue().Reverse();
+               }
+-              else
+-              {
+-                NewOFo = MF(Fo).Orientation();
+-              }
+-
+-              MF.Bind(Fo, SH.Oriented(NewOFo));
+-              //	      B.Add  (SH.Oriented(TopAbs_FORWARD),Fo.Oriented(NewO));
+-              TopoDS_Shape arefShapeFo = SH.Oriented(TopAbs_FORWARD);
+-              B.Add(arefShapeFo, Fo.Oriented(NewOFo));
+             }
+-            // Rebind the free edges of the old shell to the new shell
+-            // gka BUG 6491
+-            TopExp_Explorer aexp(SH, TopAbs_EDGE);
+-            for (; aexp.More(); aexp.Next())
++            // Splice the ordered face list. Build each face into its final
++            // shell once, even if several partially connected shells merge.
++            aWork.Faces.Append(anOldWork.Faces);
++            for (const TopoDS_Shape& anEdge : anOldWork.FreeEdges)
+             {
+-              // for (NCollection_DataMap<TopoDS_Shape, TopoDS_Shape,
+-              // TopTools_ShapeMapHasher>::Iterator itm(M);
+-              //		 itm.More(); ) {
+-              if (!M.IsBound(aexp.Current()))
+-              {
+-                continue;
+-              }
+-              const TopoDS_Shape& ae = aexp.Current();
+-              TopoDS_Shape        as = M.Find(ae);
+-              if (as.IsSame(oldShell))
+-              {
+-                // update the orientation of free edges in SH.
+-                if (Rev)
+-                {
+-                  NewO = TopAbs::Reverse(as.Orientation());
+-                }
+-                else
+-                {
+-                  NewO = as.Orientation();
+-                }
+-
+-                M.Bind(ae, SH.Oriented(NewO));
+-              }
++              TopoDS_Shape& aBinding = M.ChangeFind(anEdge);
++              const TopAbs_Orientation anOri = aBinding.Orientation();
++              aBinding = SH.Oriented(Rev ? TopAbs::Reverse(anOri) : anOri);
++              aWork.FreeEdges.Add(anEdge);
+             }
++            aShellWork.UnBind(oldShell);
+             // remove the old shell from the result
+             B.Remove(result, oldShell.Oriented(TopAbs_FORWARD));
+           }
+           // Test if SH is always orientable.
+           TopAbs_Orientation anOrien = E.Orientation();
+-          if (MF(Shape).Orientation() == TopAbs_REVERSED)
++          if (aFaceOri == TopAbs_REVERSED)
+           {
+             anOrien = TopAbs::Reverse(anOrien);
+           }
+@@ -537,17 +509,19 @@ TopoDS_Shape BRepTools_Quilt::Shells() const
+ 
+           // remove the edge from M (no more a free edge)
+           M.UnBind(E);
++          aWork.FreeEdges.Remove(E);
+         }
+         else
+         {
+           NewO = E.Orientation();
+-          if (MF(Shape).Orientation() == TopAbs_REVERSED)
++          if (aFaceOri == TopAbs_REVERSED)
+           {
+             NewO = TopAbs::Reverse(NewO);
+           }
+           if (!E.IsNull())
+           {
+             M.Bind(E, SH.Oriented(NewO));
++            aWork.FreeEdges.Add(E);
+           }
+           else
+           {
+@@ -556,8 +530,6 @@ TopoDS_Shape BRepTools_Quilt::Shells() const
+         }
+       }
+ 
+-      // freeze the shell
+-      SH.Free(false);
+     }
+     else
+     {
+@@ -567,6 +539,17 @@ TopoDS_Shape BRepTools_Quilt::Shells() const
+     // it.Next();
+   }
+ 
++  for (TopoDS_Iterator it(result); it.More(); it.Next())
++  {
++    TopoDS_Shape aShell = it.Value().Oriented(TopAbs_FORWARD);
++    aShell.Free(true);
++    for (const TopoDS_Shape& aFace : aShellWork.Find(aShell).Faces)
++    {
++      B.Add(aShell, aFace);
++    }
++    aShell.Free(false);
++  }
++
+   // Unclose all shells having free edges
+   for (NCollection_DataMap<TopoDS_Shape, TopoDS_Shape, TopTools_ShapeMapHasher>::Iterator it(M);
+        it.More();

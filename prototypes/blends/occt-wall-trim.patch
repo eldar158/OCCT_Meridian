@@ -1,0 +1,627 @@
+diff --git a/src/ModelingAlgorithms/TKFillet/BRepFilletAPI/BRepFilletAPI_MakeChamfer.cxx b/src/ModelingAlgorithms/TKFillet/BRepFilletAPI/BRepFilletAPI_MakeChamfer.cxx
+index c73518d86..f911bca9f 100644
+--- a/src/ModelingAlgorithms/TKFillet/BRepFilletAPI/BRepFilletAPI_MakeChamfer.cxx
++++ b/src/ModelingAlgorithms/TKFillet/BRepFilletAPI/BRepFilletAPI_MakeChamfer.cxx
+@@ -283,6 +283,8 @@ occ::handle<TopOpeBRepBuild_HBuilder> BRepFilletAPI_MakeChamfer::Builder() const
+ 
+ void BRepFilletAPI_MakeChamfer::Build(const Message_ProgressRange& /*theRange*/)
+ {
++  NotDone();
++  myMap.Clear();
+   myBuilder.Compute();
+   if (myBuilder.IsDone())
+   {
+@@ -318,6 +320,10 @@ const NCollection_List<TopoDS_Shape>& BRepFilletAPI_MakeChamfer::Generated(const
+ 
+ const NCollection_List<TopoDS_Shape>& BRepFilletAPI_MakeChamfer::Modified(const TopoDS_Shape& F)
+ {
++  if (const auto& aHistory = myBuilder.ObstacleHistory(); !aHistory.IsNull())
++  {
++    return aHistory->Modified(F);
++  }
+   myGenerated.Clear();
+ 
+   if (myBuilder.Builder()->IsSplit(F, TopAbs_OUT))
+@@ -351,6 +357,10 @@ const NCollection_List<TopoDS_Shape>& BRepFilletAPI_MakeChamfer::Modified(const
+ 
+ bool BRepFilletAPI_MakeChamfer::IsDeleted(const TopoDS_Shape& F)
+ {
++  if (const auto& aHistory = myBuilder.ObstacleHistory(); !aHistory.IsNull())
++  {
++    return aHistory->IsRemoved(F);
++  }
+   return !(myMap.Contains(F) || myBuilder.Builder()->IsSplit(F, TopAbs_OUT)
+            || myBuilder.Builder()->IsSplit(F, TopAbs_IN)
+            || myBuilder.Builder()->IsSplit(F, TopAbs_ON));
+diff --git a/src/ModelingAlgorithms/TKFillet/BRepFilletAPI/BRepFilletAPI_MakeFillet.cxx b/src/ModelingAlgorithms/TKFillet/BRepFilletAPI/BRepFilletAPI_MakeFillet.cxx
+index 5d7882ca7..503080eb9 100644
+--- a/src/ModelingAlgorithms/TKFillet/BRepFilletAPI/BRepFilletAPI_MakeFillet.cxx
++++ b/src/ModelingAlgorithms/TKFillet/BRepFilletAPI/BRepFilletAPI_MakeFillet.cxx
+@@ -24,6 +24,7 @@
+ // code is involved and which license requirement needs to be resolved.
+ 
+ #include <BRepFilletAPI_MakeFillet.hxx>
++#include <Standard_OutOfRange.hxx>
+ #include <ChFiDS_ErrorStatus.hxx>
+ #include <ChFiDS_Spine.hxx>
+ #include <Geom_Surface.hxx>
+@@ -379,6 +380,8 @@ occ::handle<TopOpeBRepBuild_HBuilder> BRepFilletAPI_MakeFillet::Builder() const
+ 
+ void BRepFilletAPI_MakeFillet::Build(const Message_ProgressRange& /*theRange*/)
+ {
++  NotDone();
++  myMap.Clear();
+   myBuilder.Compute();
+   if (myBuilder.IsDone())
+   {
+@@ -407,6 +410,10 @@ void BRepFilletAPI_MakeFillet::Reset()
+ 
+ int BRepFilletAPI_MakeFillet::NbSurfaces() const
+ {
++  if (!myBuilder.ObstacleHistory().IsNull())
++  {
++    return 1;
++  }
+   return (myBuilder.Builder()->DataStructure())->NbSurfaces();
+ }
+ 
+@@ -414,6 +421,11 @@ int BRepFilletAPI_MakeFillet::NbSurfaces() const
+ 
+ const NCollection_List<TopoDS_Shape>& BRepFilletAPI_MakeFillet::NewFaces(const int I)
+ {
++  if (!myBuilder.ObstacleHistory().IsNull())
++  {
++    Standard_OutOfRange_Raise_if(I != 1, "BRepFilletAPI_MakeFillet::NewFaces");
++    return myBuilder.ObstacleFaces();
++  }
+   return (*(NCollection_List<TopoDS_Shape>*)&(myBuilder.Builder()->NewFaces(I)));
+ }
+ 
+@@ -451,6 +463,10 @@ const NCollection_List<TopoDS_Shape>& BRepFilletAPI_MakeFillet::Generated(const
+ 
+ const NCollection_List<TopoDS_Shape>& BRepFilletAPI_MakeFillet::Modified(const TopoDS_Shape& F)
+ {
++  if (const auto& aHistory = myBuilder.ObstacleHistory(); !aHistory.IsNull())
++  {
++    return aHistory->Modified(F);
++  }
+   myGenerated.Clear();
+ 
+   if (myBuilder.Builder()->IsSplit(F, TopAbs_OUT))
+@@ -484,6 +500,10 @@ const NCollection_List<TopoDS_Shape>& BRepFilletAPI_MakeFillet::Modified(const T
+ 
+ bool BRepFilletAPI_MakeFillet::IsDeleted(const TopoDS_Shape& F)
+ {
++  if (const auto& aHistory = myBuilder.ObstacleHistory(); !aHistory.IsNull())
++  {
++    return aHistory->IsRemoved(F);
++  }
+   return !(myMap.Contains(F) || myBuilder.Builder()->IsSplit(F, TopAbs_OUT)
+            || myBuilder.Builder()->IsSplit(F, TopAbs_IN)
+            || myBuilder.Builder()->IsSplit(F, TopAbs_ON));
+diff --git a/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder.cxx b/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder.cxx
+index 16bf032ba..12ad0ab04 100644
+--- a/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder.cxx
++++ b/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder.cxx
+@@ -24,6 +24,30 @@
+ // code is involved and which license requirement needs to be resolved.
+ 
+ #include <Adaptor2d_Curve2d.hxx>
++#include <BRepAdaptor_Curve.hxx>
++#include <BRepAlgoAPI_Cut.hxx>
++#include <BRepAlgoAPI_Fuse.hxx>
++#include <BRepBuilderAPI_MakeEdge.hxx>
++#include <BRepBuilderAPI_MakeFace.hxx>
++#include <BRepBuilderAPI_MakeSolid.hxx>
++#include <BRepBuilderAPI_MakeWire.hxx>
++#include <BRepBuilderAPI_Sewing.hxx>
++#include <BRepCheck_Analyzer.hxx>
++#include <BRepClass3d_SolidClassifier.hxx>
++#include <BRepPrimAPI_MakeCylinder.hxx>
++#include <BRep_Tool.hxx>
++#include <ChFiDS_ChamfSpine.hxx>
++#include <ChFiDS_FilSpine.hxx>
++#include <ElCLib.hxx>
++#include <ElSLib.hxx>
++#include <Geom_ConicalSurface.hxx>
++#include <Geom_CylindricalSurface.hxx>
++#include <Geom_ToroidalSurface.hxx>
++#include <TopoDS_Solid.hxx>
++#include <TopoDS_Iterator.hxx>
++#include <TopTools_ShapeMapHasher.hxx>
++#include <TopExp.hxx>
++#include <NCollection_IndexedMap.hxx>
+ #include <Blend_FuncInv.hxx>
+ #include <BRepBlend_Line.hxx>
+ #include <BRepLib.hxx>
+@@ -38,6 +62,7 @@
+ #include <NCollection_List.hxx>
+ #include <ChFiDS_Spine.hxx>
+ #include <Geom2d_Curve.hxx>
++#include <gp_Lin.hxx>
+ #include <gp_Pnt2d.hxx>
+ #include <Precision.hxx>
+ #include <ShapeFix.hxx>
+@@ -168,6 +193,291 @@ void ChFi3d_Builder::ExtentAnalyse()
+ 
+ //=================================================================================================
+ 
++bool ChFi3d_Builder::TrimCircularBlend(const occ::handle<ChFiDS_Stripe>& theStripe)
++{
++  TopoDS_Shape anInput = myShape;
++  while (anInput.ShapeType() == TopAbs_COMPOUND)
++  {
++    TopoDS_Iterator aChild(anInput);
++    if (!aChild.More())
++    {
++      return false;
++    }
++    anInput = aChild.Value();
++    aChild.Next();
++    if (aChild.More())
++    {
++      return false;
++    }
++  }
++  if (anInput.ShapeType() != TopAbs_SOLID)
++  {
++    return false;
++  }
++
++  const auto& aSpine   = theStripe->Spine();
++  const auto& aPatches = theStripe->SetOfSurfData()->Sequence();
++  if (aSpine->IsPeriodic() || aPatches.IsEmpty())
++  {
++    return false;
++  }
++
++  double     aSize    = 0.;
++  const auto aChamfer = occ::down_cast<ChFiDS_ChamfSpine>(aSpine);
++  if (!aChamfer.IsNull())
++  {
++    if (aChamfer->Mode() != ChFiDS_ClassicChamfer || aChamfer->IsChamfer() != ChFiDS_Sym)
++    {
++      return false;
++    }
++    aChamfer->GetDist(aSize);
++  }
++  else
++  {
++    const auto aFillet = occ::down_cast<ChFiDS_FilSpine>(aSpine);
++    if (aFillet.IsNull() || !aFillet->IsConstant())
++    {
++      return false;
++    }
++    aSize = aFillet->Radius();
++  }
++
++  const BRepAdaptor_Curve aFirstCurve(aSpine->Edges(1));
++  if (aFirstCurve.GetType() != GeomAbs_Circle || aSize <= Precision::Confusion())
++  {
++    return false;
++  }
++  const gp_Circ aCircle     = aFirstCurve.Circle();
++  const gp_Pnt  aCenter     = aCircle.Location();
++  const double  aRadius     = aCircle.Radius();
++  const double  aTol        = Precision::Confusion();
++  const double  aFullTurn   = 2. * M_PI;
++  double        anAngle     = 0.;
++  double        aLongestArc = 0.;
++  gp_Pnt        aMidpoint;
++  for (int anIndex = 1; anIndex <= aSpine->NbEdges(); ++anIndex)
++  {
++    const BRepAdaptor_Curve aCurve(aSpine->Edges(anIndex));
++    if (aCurve.GetType() != GeomAbs_Circle)
++    {
++      return false;
++    }
++    const gp_Circ aPart = aCurve.Circle();
++    if (aPart.Location().Distance(aCenter) > aTol || std::abs(aPart.Radius() - aRadius) > aTol
++        || !aPart.Axis().IsParallel(aCircle.Axis(), Precision::Angular()))
++    {
++      return false;
++    }
++    occ::handle<BRepAdaptor_Surface> aFirstSupport, aSecondSupport;
++    ConexFaces(aSpine, anIndex, aFirstSupport, aSecondSupport);
++    const bool  isPlaneFirst = aFirstSupport->GetType() == GeomAbs_Plane;
++    const auto& aPlane       = isPlaneFirst ? aFirstSupport : aSecondSupport;
++    const auto& aCylinder    = isPlaneFirst ? aSecondSupport : aFirstSupport;
++    if (aPlane->GetType() != GeomAbs_Plane || aCylinder->GetType() != GeomAbs_Cylinder)
++    {
++      return false;
++    }
++    const gp_Pln      aSupportPlane    = aPlane->Plane();
++    const gp_Cylinder aSupportCylinder = aCylinder->Cylinder();
++    if (aSupportPlane.Distance(aCenter) > aTol
++        || !aSupportPlane.Axis().IsParallel(aCircle.Axis(), Precision::Angular())
++        || !aSupportCylinder.Axis().IsParallel(aCircle.Axis(), Precision::Angular())
++        || gp_Lin(aSupportCylinder.Axis()).Distance(aCenter) > aTol
++        || std::abs(aSupportCylinder.Radius() - aRadius) > aTol)
++    {
++      return false;
++    }
++    const double aLength = aCurve.LastParameter() - aCurve.FirstParameter();
++    anAngle += aLength;
++    if (aLength > aLongestArc)
++    {
++      aLongestArc = aLength;
++      aMidpoint   = aCurve.Value(0.5 * (aCurve.FirstParameter() + aCurve.LastParameter()));
++    }
++  }
++  if (anAngle >= aFullTurn - Precision::Angular())
++  {
++    return false;
++  }
++
++  const auto& aDS      = myDS->DS();
++  const auto& aSurface = aDS.Surface(aPatches.First()->Surf()).Surface();
++  const auto  aCone    = occ::down_cast<Geom_ConicalSurface>(aSurface);
++  const auto  aTorus   = occ::down_cast<Geom_ToroidalSurface>(aSurface);
++  if ((aChamfer.IsNull() && aTorus.IsNull()) || (!aChamfer.IsNull() && aCone.IsNull()))
++  {
++    return false;
++  }
++
++  const gp_Dir aRadial(gp_Vec(aCenter, aMidpoint));
++  const gp_Pnt aCrest     = aCenter.Translated(gp_Vec(aRadial) * (aRadius + aSize));
++  const gp_Dir anAxis     = aCircle.Axis().Direction();
++  auto         parameters = [&](const gp_Pnt& thePoint, double& theU, double& theV) {
++    if (!aCone.IsNull())
++    {
++      ElSLib::Parameters(aCone->Cone(), thePoint, theU, theV);
++    }
++    else
++    {
++      ElSLib::Parameters(aTorus->Torus(), thePoint, theU, theV);
++    }
++    return aSurface->Value(theU, theV).Distance(thePoint) <= aTol;
++  };
++  double aU, aCrestV, aToeV;
++  if (!parameters(aCrest, aU, aCrestV))
++  {
++    return false;
++  }
++  gp_Vec aDepth = gp_Vec(anAxis) * aSize;
++  if (!parameters(aMidpoint.Translated(aDepth), aU, aToeV))
++  {
++    aDepth.Reverse();
++    if (!parameters(aMidpoint.Translated(aDepth), aU, aToeV))
++    {
++      return false;
++    }
++  }
++  if (!aTorus.IsNull() && std::abs(aCrestV - aToeV) > M_PI)
++  {
++    aToeV += aToeV < aCrestV ? aFullTurn : -aFullTurn;
++  }
++
++  // Close the swept section using its original cylindrical and planar supports.
++  const gp_Pnt                               aBottom = aCenter.Translated(aDepth);
++  const gp_Dir                               anUp(-aDepth);
++  const gp_Ax3                               aCylinderAxes(aBottom, anUp);
++  const occ::handle<Geom_CylindricalSurface> aCylinder =
++    new Geom_CylindricalSurface(aCylinderAxes, aRadius);
++  const TopoDS_Face anInner =
++    BRepBuilderAPI_MakeFace(aCylinder, 0., aFullTurn, 0., aSize, aTol).Face();
++  const TopoDS_Face aBlend = BRepBuilderAPI_MakeFace(aSurface,
++                                                     0.,
++                                                     aFullTurn,
++                                                     std::min(aCrestV, aToeV),
++                                                     std::max(aCrestV, aToeV),
++                                                     aTol)
++                               .Face();
++  const gp_Ax2      aLidAxes(aCenter, anUp);
++  const TopoDS_Wire anOuter =
++    BRepBuilderAPI_MakeWire(BRepBuilderAPI_MakeEdge(gp_Circ(aLidAxes, aRadius + aSize)).Edge())
++      .Wire();
++  TopoDS_Wire anOpening =
++    BRepBuilderAPI_MakeWire(BRepBuilderAPI_MakeEdge(gp_Circ(aLidAxes, aRadius)).Edge()).Wire();
++  anOpening.Reverse();
++  BRepBuilderAPI_MakeFace aLid(anOuter, true);
++  aLid.Add(anOpening);
++  BRepBuilderAPI_Sewing aSewing(aTol);
++  aSewing.Add(anInner);
++  aSewing.Add(aBlend);
++  aSewing.Add(aLid.Face());
++  aSewing.Perform();
++  const TopoDS_Shape& aSewn = aSewing.SewedShape();
++  if (aSewn.IsNull() || aSewn.ShapeType() != TopAbs_SHELL)
++  {
++    return false;
++  }
++  TopoDS_Solid aTool = BRepBuilderAPI_MakeSolid(TopoDS::Shell(aSewn)).Solid();
++  if (!BRepLib::OrientClosedSolid(aTool) || !BRepCheck_Analyzer(aTool).IsValid())
++  {
++    return false;
++  }
++
++  // Subtract the input to trim the blend at its walls. Keep the component
++  // reached from the selected contour, and verify it stays within that contour.
++  // At one quarter of the section depth this offset lies within both
++  // the chamfer and fillet profiles.
++  const gp_Pnt    aSeed = aMidpoint.Translated(aDepth * 0.25 + gp_Vec(aRadial) * (aSize / 16.));
++  BRepAlgoAPI_Cut aTrim;
++  aTrim.SetArguments({aTool});
++  aTrim.SetTools({anInput});
++  aTrim.SetNonDestructive(true);
++  aTrim.SetToFillHistory(false);
++  aTrim.Build();
++  if (!aTrim.IsDone())
++  {
++    return false;
++  }
++  TopoDS_Shape anAddition;
++  for (TopExp_Explorer anExp(aTrim.Shape(), TopAbs_SOLID); anExp.More(); anExp.Next())
++  {
++    BRepClass3d_SolidClassifier aClassifier(anExp.Current(), aSeed, aTol);
++    if (aClassifier.State() == TopAbs_IN)
++    {
++      anAddition = anExp.Current();
++      break;
++    }
++  }
++  if (anAddition.IsNull())
++  {
++    return false;
++  }
++
++  const gp_Pnt  aFirst = BRep_Tool::Pnt(aSpine->FirstVertex());
++  const gp_Pnt  aLast  = BRep_Tool::Pnt(aSpine->LastVertex());
++  gp_Ax2        aSectorAxes(aBottom, anUp, gp_Dir(gp_Vec(aCenter, aFirst)));
++  const gp_Circ aSectorCircle(gp_Ax2(aCenter, anUp, aSectorAxes.XDirection()), aRadius);
++  if (std::abs(ElCLib::Parameter(aSectorCircle, aLast) - anAngle) > aTol / aRadius)
++  {
++    aSectorAxes.SetXDirection(gp_Dir(gp_Vec(aCenter, aLast)));
++  }
++  const TopoDS_Shape aSector =
++    BRepPrimAPI_MakeCylinder(aSectorAxes, aRadius + aSize, aSize, anAngle).Shape();
++  BRepAlgoAPI_Cut anExcess;
++  anExcess.SetArguments({anAddition});
++  anExcess.SetTools({aSector});
++  anExcess.SetNonDestructive(true);
++  anExcess.SetToFillHistory(false);
++  anExcess.Build();
++  if (!anExcess.IsDone() || TopExp_Explorer(anExcess.Shape(), TopAbs_SOLID).More())
++  {
++    return false;
++  }
++
++  BRepAlgoAPI_Fuse aFuse;
++  aFuse.SetArguments({anInput});
++  aFuse.SetTools({anAddition});
++  aFuse.SetNonDestructive(true);
++  aFuse.Build();
++  if (!aFuse.IsDone())
++  {
++    return false;
++  }
++  aFuse.SimplifyResult();
++  NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> aSolids;
++  TopExp::MapShapes(aFuse.Shape(), TopAbs_SOLID, aSolids);
++  if (aSolids.Extent() != 1 || !BRepCheck_Analyzer(aFuse.Shape()).IsValid())
++  {
++    return false;
++  }
++
++  auto aHistory = aFuse.History();
++  for (TopExp_Explorer anExp(aFuse.Shape(), TopAbs_FACE); anExp.More(); anExp.Next())
++  {
++    const auto& aFace = TopoDS::Face(anExp.Current());
++    if (BRep_Tool::Surface(aFace) == aSurface)
++    {
++      myObstacleFaces.Append(aFace);
++    }
++  }
++  if (myObstacleFaces.IsEmpty())
++  {
++    return false;
++  }
++  for (int anIndex = 1; anIndex <= aSpine->NbEdges(); ++anIndex)
++  {
++    for (const auto& aFace : myObstacleFaces)
++    {
++      aHistory->AddGenerated(aSpine->Edges(anIndex), aFace);
++    }
++  }
++  myObstacleHistory = aHistory;
++  myShapeResult     = aFuse.Shape();
++  done              = true;
++  return true;
++}
++
++//=================================================================================================
++
+ void ChFi3d_Builder::Compute()
+ {
+ 
+@@ -217,6 +527,10 @@ void ChFi3d_Builder::Compute()
+     {
+       OCC_CATCH_SIGNALS
+       PerformSetOfSurf(itel.ChangeValue());
++      if (!myObstacleHistory.IsNull())
++      {
++        return;
++      }
+     }
+     catch (Standard_Failure const& anException)
+     {
+@@ -734,6 +1048,8 @@ void ChFi3d_Builder::PerformFilletOnVertex(const int Index)
+ void ChFi3d_Builder::Reset()
+ {
+   done = false;
++  myObstacleHistory.Nullify();
++  myObstacleFaces.Clear();
+   myVDataMap.Clear();
+   myRegul.Clear();
+   myEVIMap.Clear();
+@@ -760,6 +1076,10 @@ void ChFi3d_Builder::Reset()
+ const NCollection_List<TopoDS_Shape>& ChFi3d_Builder::Generated(const TopoDS_Shape& EouV)
+ {
+   myGenerated.Clear();
++  if (!myObstacleHistory.IsNull())
++  {
++    return myObstacleHistory->Generated(EouV);
++  }
+   if (EouV.IsNull())
+   {
+     return myGenerated;
+diff --git a/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder.hxx b/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder.hxx
+index ab5614b1a..9f3f1ce2b 100644
+--- a/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder.hxx
++++ b/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder.hxx
+@@ -19,6 +19,7 @@
+ 
+ #include <BRepAdaptor_Curve2d.hxx>
+ #include <BRepAdaptor_Surface.hxx>
++#include <BRepTools_History.hxx>
+ #include <GeomAbs_Shape.hxx>
+ #include <ChFiDS_ErrorStatus.hxx>
+ #include <ChFiDS_Map.hxx>
+@@ -137,6 +138,11 @@ public:
+   //! if (!Isdone())
+   Standard_EXPORT TopoDS_Shape Shape() const;
+ 
++  //! Boolean history for blends trimmed by a contour-end obstacle.
++  const occ::handle<BRepTools_History>& ObstacleHistory() const { return myObstacleHistory; }
++
++  const NCollection_List<TopoDS_Shape>& ObstacleFaces() const { return myObstacleFaces; }
++
+   //! Advanced function for the history
+   Standard_EXPORT const NCollection_List<TopoDS_Shape>& Generated(const TopoDS_Shape& EouV);
+ 
+@@ -817,7 +823,8 @@ private:
+                                 occ::handle<BRepAdaptor_Surface>&   HSbis,
+                                 gp_Pnt2d&                           Pbis,
+                                 const bool                          Decroch,
+-                                const TopoDS_Vertex&                Vref) const;
++                                const TopoDS_Vertex&                Vref,
++                                bool&                               theInteriorEndObstacle) const;
+ 
+   Standard_EXPORT void StartSol(const occ::handle<ChFiDS_Stripe>&      S,
+                                 const occ::handle<ChFiDS_ElSpine>&     HGuide,
+@@ -838,6 +845,10 @@ private:
+   //! than default initial value.
+   Standard_EXPORT void UpdateTolesp();
+ 
++  bool TrimCircularBlend(const occ::handle<ChFiDS_Stripe>& theStripe);
++
++  occ::handle<BRepTools_History> myObstacleHistory;
++  NCollection_List<TopoDS_Shape> myObstacleFaces;
+   TopoDS_Shape                   myShape;
+   double                         angular;
+   NCollection_List<TopoDS_Shape> myGenerated;
+diff --git a/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder_2.cxx b/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder_2.cxx
+index 535877902..9a6ca7ee0 100644
+--- a/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder_2.cxx
++++ b/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder_2.cxx
+@@ -1201,7 +1201,8 @@ bool ChFi3d_Builder::StartSol(
+   occ::handle<BRepAdaptor_Surface>&   HSBis, // Face of support
+   gp_Pnt2d&                           PBis,  // and its point
+   const bool                          decroch,
+-  const TopoDS_Vertex&                Vref) const
++  const TopoDS_Vertex&                Vref,
++  bool&                               theInteriorEndObstacle) const
+ {
+   RecP       = false;
+   RecS       = false;
+@@ -1531,6 +1532,8 @@ bool ChFi3d_Builder::StartSol(
+         {
+           if (ex.Current().IsSame(Vref))
+           {
++            theInteriorEndObstacle |=
++              !aCommonPoint.IsVertex() || !aCommonPoint.Vertex().IsSame(Vref);
+             c1obstacle = false;
+             break;
+           }
+@@ -2401,6 +2404,7 @@ void ChFi3d_Builder::PerformSetOfSurfOnElSpine(const occ::handle<ChFiDS_ElSpine>
+   double First   = wf;
+   double Last    = wl;
+   bool   Ok1 = true, Ok2 = true;
++  bool   anInteriorEndObstacle = false;
+   // Restore the next KPart if it exists
+   TopoDS_Vertex Vref;
+   if (ref.IsNull() && raf.IsNull())
+@@ -2462,7 +2466,8 @@ void ChFi3d_Builder::PerformSetOfSurfOnElSpine(const occ::handle<ChFiDS_ElSpine>
+                    HS3,
+                    pp3,
+                    decroch1,
+-                   Vref);
++                   Vref,
++                   anInteriorEndObstacle);
+     Ok2 = StartSol(Spine,
+                    HS2,
+                    pp2,
+@@ -2480,7 +2485,8 @@ void ChFi3d_Builder::PerformSetOfSurfOnElSpine(const occ::handle<ChFiDS_ElSpine>
+                    HS4,
+                    pp4,
+                    decroch2,
+-                   Vref);
++                   Vref,
++                   anInteriorEndObstacle);
+     HC1.Nullify();
+     HC2.Nullify();
+ 
+@@ -2537,6 +2543,7 @@ void ChFi3d_Builder::PerformSetOfSurfOnElSpine(const occ::handle<ChFiDS_ElSpine>
+   while (!fini)
+   {
+     // are these the ends (no extension on periodic).
++    anInteriorEndObstacle = false;
+     Ok1 = true, Ok2 = true;
+     if (!Spine->IsPeriodic())
+     {
+@@ -2608,7 +2615,8 @@ void ChFi3d_Builder::PerformSetOfSurfOnElSpine(const occ::handle<ChFiDS_ElSpine>
+                      HS3,
+                      pp3,
+                      decroch1,
+-                     Vref);
++                     Vref,
++                     anInteriorEndObstacle);
+       Ok2 = StartSol(Spine,
+                      HS2,
+                      pp2,
+@@ -2626,7 +2634,14 @@ void ChFi3d_Builder::PerformSetOfSurfOnElSpine(const occ::handle<ChFiDS_ElSpine>
+                      HS4,
+                      pp4,
+                      decroch2,
+-                     Vref);
++                     Vref,
++                     anInteriorEndObstacle);
++    }
++
++    // A hit inside the neighboring edge may occur before the blend reaches its end.
++    if (!Simul && anInteriorEndObstacle && myListStripe.Extent() == 1 && TrimCircularBlend(Stripe))
++    {
++      return;
+     }
+ 
+     // No more connected faces. Construction of the tangent plane to continue the path
+@@ -3426,6 +3441,10 @@ void ChFi3d_Builder::PerformSetOfKGen(occ::handle<ChFiDS_Stripe>& Stripe, const
+   for (; ILES.More(); ILES.Next())
+   {
+     PerformSetOfSurfOnElSpine(ILES.Value(), Stripe, It1, It2, Simul);
++    if (!myObstacleHistory.IsNull())
++    {
++      return;
++    }
+   }
+   if (!Simul)
+   {
+@@ -4014,7 +4033,7 @@ void ChFi3d_Builder::PerformSetOfSurf(occ::handle<ChFiDS_Stripe>& Stripe, const
+ 
+   PerformSetOfKGen(Stripe, Simul);
+ 
+-  if (!Simul)
++  if (!Simul && myObstacleHistory.IsNull())
+   {
+     ChFi3d_MakeExtremities(Stripe, DStr, myEFMap, tolapp3d, tol2d);
+   }
+diff --git a/src/ModelingAlgorithms/TKFillet/EXTERNLIB.cmake b/src/ModelingAlgorithms/TKFillet/EXTERNLIB.cmake
+index 91e63cdb5..258ba44d8 100644
+--- a/src/ModelingAlgorithms/TKFillet/EXTERNLIB.cmake
++++ b/src/ModelingAlgorithms/TKFillet/EXTERNLIB.cmake
+@@ -11,4 +11,5 @@ set(OCCT_TKFillet_EXTERNAL_LIBS
+   TKBool
+   TKShHealing
+   TKBO
++  TKPrim
+ )

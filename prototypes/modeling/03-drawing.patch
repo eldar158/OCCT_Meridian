@@ -1,0 +1,94 @@
+diff --git a/src/ModelingAlgorithms/TKHLR/HLRBRep/HLRBRep_Data.cxx b/src/ModelingAlgorithms/TKHLR/HLRBRep/HLRBRep_Data.cxx
+index e682fe0eb..42aa281a0 100644
+--- a/src/ModelingAlgorithms/TKHLR/HLRBRep/HLRBRep_Data.cxx
++++ b/src/ModelingAlgorithms/TKHLR/HLRBRep/HLRBRep_Data.cxx
+@@ -17,6 +17,9 @@
+ // #define No_Standard_OutOfRange
+ 
+ #include <BRepTopAdaptor_Tool.hxx>
++#include <Bnd_Box2d.hxx>
++#include <NCollection_UBTreeFiller.hxx>
++#include <algorithm>
+ #include <BRepTopAdaptor_TopolTool.hxx>
+ #include <ElCLib.hxx>
+ #include <Geom2d_Curve.hxx>
+@@ -74,9 +77,42 @@ static long unsigned Mask32[32] = {
+ 
+ static const int SIZEUV = 8;
+ 
++namespace
++{
++using EdgeTree = NCollection_UBTree<int, Bnd_Box2d>;
++
++Bnd_Box2d projectedBox(const HLRAlgo_EdgesBlock::MinMaxIndices& theBounds)
++{
++  // The two 15-bit lanes of the first word are orthogonal projected axes.
++  Bnd_Box2d aBox;
++  aBox.Update(theBounds.Min[0] >> 16, theBounds.Min[0] & 0x7fff,
++              theBounds.Max[0] >> 16, theBounds.Max[0] & 0x7fff);
++  return aBox;
++}
++
++class EdgeSelector : public EdgeTree::Selector
++{
++public:
++  EdgeSelector(const Bnd_Box2d& theBox, NCollection_Array1<int>& theIds)
++      : Box(theBox), Ids(theIds) {}
++  bool Reject(const Bnd_Box2d& theBox) const override { return Box.IsOut(theBox); }
++  bool Accept(const int& theId) override
++  {
++    Ids(++Count) = theId;
++    return true;
++  }
++  int Count = 0;
++
++private:
++  Bnd_Box2d Box;
++  NCollection_Array1<int>& Ids;
++};
++}
++
+ class TableauRejection
+ {
+ public:
++  EdgeTree ProjectedEdges;
+   // clang-format off
+   double **UV;               //-- UV[i][j]     contient le param (U sur Ci) de l intersection de Ci avec C(IndUV[j])
+   // clang-format on
+@@ -1015,6 +1051,18 @@ void HLRBRep_Data::InitBoundSort(const HLRAlgo_EdgesBlock::MinMaxIndices& MinMax
+       }
+     }
+   }
++  auto& aTree = static_cast<TableauRejection*>(myReject)->ProjectedEdges;
++  aTree.Clear();
++  if (myNbrSortEd >= 256)
++  {
++    NCollection_UBTreeFiller<int, Bnd_Box2d> aFiller(aTree);
++    for (int i = 1; i <= myNbrSortEd; ++i)
++    {
++      const int anEdge = myEdgeIndices(i);
++      aFiller.Add(anEdge, projectedBox(myEData(anEdge).MinMax()));
++    }
++    aFiller.Fill();
++  }
+ }
+ 
+ //=================================================================================================
+@@ -1032,6 +1080,17 @@ void HLRBRep_Data::InitEdge(
+   iFaceBack   = iFaceData->Back();
+   iFaceSimp   = iFaceData->Simple();
+   iFaceMinMax = &iFaceData->Wires()->MinMax();
++  auto& aTree = static_cast<TableauRejection*>(myReject)->ProjectedEdges;
++  if (!aTree.IsEmpty())
++  {
++    EdgeSelector aSelector(projectedBox(*iFaceMinMax), myEdgeIndices);
++    aTree.Select(aSelector);
++    myNbrSortEd = aSelector.Count;
++    if (myNbrSortEd > 1)
++    {
++      std::sort(&myEdgeIndices(1), &myEdgeIndices(myNbrSortEd) + 1);
++    }
++  }
+   iFaceType   = iFaceGeom->GetType();
+   iFaceTest   = !iFaceSimp;
+   mySLProps.SetSurface(iFaceGeom);

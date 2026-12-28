@@ -1,0 +1,198 @@
+diff --git a/src/ModelingData/TKBRep/BRepTools/BRepTools_Quilt.cxx b/src/ModelingData/TKBRep/BRepTools/BRepTools_Quilt.cxx
+index c6a0f3d89..0b7ae4b4d 100644
+--- a/src/ModelingData/TKBRep/BRepTools/BRepTools_Quilt.cxx
++++ b/src/ModelingData/TKBRep/BRepTools/BRepTools_Quilt.cxx
+@@ -382,13 +382,17 @@ TopoDS_Shape BRepTools_Quilt::Shells() const
+ 
+   // In the Map M the Shell is bound with the relative orientation of E
+   // in the shell
+-  // In the map MF we binb the face to its shell.
+-  // In the Map MF the Shell is bound with the relative orientation of F
+-  // in the shell
+ 
+-  NCollection_DataMap<TopoDS_Shape, TopoDS_Shape, TopTools_ShapeMapHasher> M, MF;
+-  BRep_Builder                                                             B;
+-  TopoDS_Compound                                                          result;
++  NCollection_DataMap<TopoDS_Shape, TopoDS_Shape, TopTools_ShapeMapHasher> M;
++  BRep_Builder B;
++  TopoDS_Compound result;
++
++  struct ShellWork
++  {
++    NCollection_List<TopoDS_Shape> Faces;
++    NCollection_Map<TopoDS_Shape, TopTools_ShapeMapHasher> FreeEdges;
++  };
++  NCollection_DataMap<TopoDS_Shape, ShellWork, TopTools_ShapeMapHasher> aShellWork;
+ 
+   B.MakeCompound(result);
+ 
+@@ -412,6 +416,7 @@ TopoDS_Shape BRepTools_Quilt::Shells() const
+ 
+       TopoDS_Shell       SH;
+       TopAbs_Orientation NewO;
++      TopAbs_Orientation aFaceOri = Shape.Orientation();
+ 
+       TopExp_Explorer itf1(Shape, TopAbs_EDGE);
+       for (; itf1.More(); itf1.Next())
+@@ -429,7 +434,7 @@ TopoDS_Shape BRepTools_Quilt::Shells() const
+             NewO = Shape.Orientation();
+           }
+ 
+-          MF.Bind(Shape, SH.Oriented(NewO));
++          aFaceOri = NewO;
+           break;
+         }
+       }
+@@ -438,16 +443,13 @@ TopoDS_Shape BRepTools_Quilt::Shells() const
+       {
+         // Create a new shell, closed. Add it to the result.
+         B.MakeShell(SH);
++        aShellWork.Bind(SH, ShellWork());
+         SH.Closed(true);
+         B.Add(result, SH);
+-        MF.Bind(Shape, SH.Oriented(Shape.Orientation()));
+       }
+ 
+-      // Add the face to the shell
+-      SH.Free(true);
+-      //      B.Add(SH.Oriented(TopAbs_FORWARD), F .Oriented(MF(F).Orientation()));
+-      TopoDS_Shape arefShape = SH.Oriented(TopAbs_FORWARD);
+-      B.Add(arefShape, Shape.Oriented(MF(Shape).Orientation()));
++      ShellWork& aWork = aShellWork.ChangeFind(SH);
++      aWork.Faces.Append(Shape.Oriented(aFaceOri));
+ 
+       TopExp_Explorer itf(Shape.Oriented(TopAbs_FORWARD), TopAbs_EDGE);
+ 
+@@ -463,7 +465,7 @@ TopoDS_Shape BRepTools_Quilt::Shells() const
+             // Fuse the old shell with the new one
+             // Compare the orientation of E in SH and in oldshell.
+             TopAbs_Orientation anOrien = E.Orientation();
+-            if (MF(Shape).Orientation() == TopAbs_REVERSED)
++            if (aFaceOri == TopAbs_REVERSED)
+             {
+               anOrien = TopAbs::Reverse(anOrien);
+             }
+@@ -471,61 +473,31 @@ TopoDS_Shape BRepTools_Quilt::Shells() const
+             bool Rev = (anOrien == oldShell.Orientation());
+             // if rev = True oldShell has to be reversed.
+ 
+-            // Add the faces of oldShell in SH.
+-            for (TopoDS_Iterator its(oldShell); its.More(); its.Next())
++            ShellWork& anOldWork = aShellWork.ChangeFind(oldShell);
++            if (Rev)
+             {
+-              const TopoDS_Face  Fo = TopoDS::Face(its.Value());
+-              TopAbs_Orientation NewOFo;
+-              // update the orientation of Fo in SH.
+-              if (Rev)
++              for (NCollection_List<TopoDS_Shape>::Iterator it(anOldWork.Faces); it.More(); it.Next())
+               {
+-                NewOFo = TopAbs::Reverse(MF(Fo).Orientation());
++                it.ChangeValue().Reverse();
+               }
+-              else
+-              {
+-                NewOFo = MF(Fo).Orientation();
+-              }
+-
+-              MF.Bind(Fo, SH.Oriented(NewOFo));
+-              //	      B.Add  (SH.Oriented(TopAbs_FORWARD),Fo.Oriented(NewO));
+-              TopoDS_Shape arefShapeFo = SH.Oriented(TopAbs_FORWARD);
+-              B.Add(arefShapeFo, Fo.Oriented(NewOFo));
+             }
+-            // Rebind the free edges of the old shell to the new shell
+-            // gka BUG 6491
+-            TopExp_Explorer aexp(SH, TopAbs_EDGE);
+-            for (; aexp.More(); aexp.Next())
++            // Splice the ordered face list. Build each face into its final
++            // shell once, even if several partially connected shells merge.
++            aWork.Faces.Append(anOldWork.Faces);
++            for (const TopoDS_Shape& anEdge : anOldWork.FreeEdges)
+             {
+-              // for (NCollection_DataMap<TopoDS_Shape, TopoDS_Shape,
+-              // TopTools_ShapeMapHasher>::Iterator itm(M);
+-              //		 itm.More(); ) {
+-              if (!M.IsBound(aexp.Current()))
+-              {
+-                continue;
+-              }
+-              const TopoDS_Shape& ae = aexp.Current();
+-              TopoDS_Shape        as = M.Find(ae);
+-              if (as.IsSame(oldShell))
+-              {
+-                // update the orientation of free edges in SH.
+-                if (Rev)
+-                {
+-                  NewO = TopAbs::Reverse(as.Orientation());
+-                }
+-                else
+-                {
+-                  NewO = as.Orientation();
+-                }
+-
+-                M.Bind(ae, SH.Oriented(NewO));
+-              }
++              TopoDS_Shape& aBinding = M.ChangeFind(anEdge);
++              const TopAbs_Orientation anOri = aBinding.Orientation();
++              aBinding = SH.Oriented(Rev ? TopAbs::Reverse(anOri) : anOri);
++              aWork.FreeEdges.Add(anEdge);
+             }
++            aShellWork.UnBind(oldShell);
+             // remove the old shell from the result
+             B.Remove(result, oldShell.Oriented(TopAbs_FORWARD));
+           }
+           // Test if SH is always orientable.
+           TopAbs_Orientation anOrien = E.Orientation();
+-          if (MF(Shape).Orientation() == TopAbs_REVERSED)
++          if (aFaceOri == TopAbs_REVERSED)
+           {
+             anOrien = TopAbs::Reverse(anOrien);
+           }
+@@ -537,17 +509,19 @@ TopoDS_Shape BRepTools_Quilt::Shells() const
+ 
+           // remove the edge from M (no more a free edge)
+           M.UnBind(E);
++          aWork.FreeEdges.Remove(E);
+         }
+         else
+         {
+           NewO = E.Orientation();
+-          if (MF(Shape).Orientation() == TopAbs_REVERSED)
++          if (aFaceOri == TopAbs_REVERSED)
+           {
+             NewO = TopAbs::Reverse(NewO);
+           }
+           if (!E.IsNull())
+           {
+             M.Bind(E, SH.Oriented(NewO));
++            aWork.FreeEdges.Add(E);
+           }
+           else
+           {
+@@ -556,8 +530,6 @@ TopoDS_Shape BRepTools_Quilt::Shells() const
+         }
+       }
+ 
+-      // freeze the shell
+-      SH.Free(false);
+     }
+     else
+     {
+@@ -567,6 +539,17 @@ TopoDS_Shape BRepTools_Quilt::Shells() const
+     // it.Next();
+   }
+ 
++  for (TopoDS_Iterator it(result); it.More(); it.Next())
++  {
++    TopoDS_Shape aShell = it.Value().Oriented(TopAbs_FORWARD);
++    aShell.Free(true);
++    for (const TopoDS_Shape& aFace : aShellWork.Find(aShell).Faces)
++    {
++      B.Add(aShell, aFace);
++    }
++    aShell.Free(false);
++  }
++
+   // Unclose all shells having free edges
+   for (NCollection_DataMap<TopoDS_Shape, TopoDS_Shape, TopTools_ShapeMapHasher>::Iterator it(M);
+        it.More();

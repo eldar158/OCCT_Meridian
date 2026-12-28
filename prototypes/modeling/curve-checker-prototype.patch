@@ -1,0 +1,410 @@
+diff --git a/src/ModelingData/TKGeomBase/GeomLib/GeomLib_CheckCurveOnSurface.cxx b/src/ModelingData/TKGeomBase/GeomLib/GeomLib_CheckCurveOnSurface.cxx
+index 4bf63eeab..b9a666f33 100644
+--- a/src/ModelingData/TKGeomBase/GeomLib/GeomLib_CheckCurveOnSurface.cxx
++++ b/src/ModelingData/TKGeomBase/GeomLib/GeomLib_CheckCurveOnSurface.cxx
+@@ -33,9 +33,11 @@
+ #include <OSD_Parallel.hxx>
+ #include <Standard_ErrorHandler.hxx>
+ #include <NCollection_Array1.hxx>
+-#include <NCollection_HArray1.hxx>
+ 
+ #include <algorithm>
++#include <array>
++#include <optional>
++#include <vector>
+ 
+ typedef NCollection_Array1<occ::handle<Adaptor3d_Curve>> Array1OfHCurve;
+ 
+@@ -47,12 +49,12 @@ static bool MinComputing(GeomLib_CheckCurveOnSurface_TargetFunc& theFunction,
+                          double&                                 theBestValue,
+                          double&                                 theBestParameter);
+ 
+-static int FillSubIntervals(const occ::handle<Adaptor3d_Curve>&   theCurve3d,
+-                            const occ::handle<Adaptor2d_Curve2d>& theCurve2d,
+-                            const double                          theFirst,
+-                            const double                          theLast,
+-                            int&                                  theNbParticles,
+-                            NCollection_Array1<double>* const     theSubIntervals = nullptr);
++static bool FillSubIntervals(const occ::handle<Adaptor3d_Curve>&   theCurve3d,
++                             const occ::handle<Adaptor2d_Curve2d>& theCurve2d,
++                             const double                          theFirst,
++                             const double                          theLast,
++                             int&                                  theNbParticles,
++                             std::vector<double>&                  theSubIntervals);
+ 
+ //=================================================================================================
+ 
+@@ -492,13 +494,13 @@ void GeomLib_CheckCurveOnSurface::Perform(
+   // at least one particle in every monotonicity interval. Therefore,
+   // number of particles should be equal to n.
+ 
+-  const int aNbSubIntervals = FillSubIntervals(myCurve,
+-                                               theCurveOnSurface->GetCurve(),
+-                                               myCurve->FirstParameter(),
+-                                               myCurve->LastParameter(),
+-                                               aNbParticles);
+-
+-  if (!aNbSubIntervals)
++  std::vector<double> aSubIntervals;
++  if (!FillSubIntervals(myCurve,
++                        theCurveOnSurface->GetCurve(),
++                        myCurve->FirstParameter(),
++                        myCurve->LastParameter(),
++                        aNbParticles,
++                        aSubIntervals))
+   {
+     myErrorStatus = 3;
+     return;
+@@ -508,38 +510,41 @@ void GeomLib_CheckCurveOnSurface::Perform(
+   {
+     OCC_CATCH_SIGNALS
+ 
+-    NCollection_Array1<double> anIntervals(1, aNbSubIntervals + 1);
+-    FillSubIntervals(myCurve,
+-                     theCurveOnSurface->GetCurve(),
+-                     myCurve->FirstParameter(),
+-                     myCurve->LastParameter(),
+-                     aNbParticles,
+-                     &anIntervals);
+-
+-    const int aNbThreads =
+-      myIsParallel
+-        ? std::min(anIntervals.Length(), OSD_ThreadPool::DefaultPool()->NbDefaultThreadsToLaunch())
+-        : 1;
++    const NCollection_Array1<double> anIntervals(aSubIntervals.front(),
++                                                 1,
++                                                 static_cast<int>(aSubIntervals.size()));
++
++    std::optional<OSD_ThreadPool::Launcher> aLauncher;
++    if (myIsParallel)
++    {
++      const occ::handle<OSD_ThreadPool>& aPool = OSD_ThreadPool::DefaultPool();
++      const int aRequested = std::min(anIntervals.Length(), aPool->NbDefaultThreadsToLaunch());
++      if (aRequested > 1)
++      {
++        aLauncher.emplace(*aPool, aRequested);
++      }
++    }
++    // An outer operation can already hold workers from the pool. Allocate
++    // one evaluator pair for each actual slot, including the caller.
++    const int aNbThreads = aLauncher ? aLauncher->NbThreads() : 1;
+     Array1OfHCurve aCurveArray(0, aNbThreads - 1);
+     Array1OfHCurve aCurveOnSurfaceArray(0, aNbThreads - 1);
+     for (int anI = 0; anI < aNbThreads; ++anI)
+     {
+-      aCurveArray.SetValue(anI, aNbThreads > 1 ? myCurve->ShallowCopy() : myCurve);
++      aCurveArray.SetValue(anI, aLauncher ? myCurve->ShallowCopy() : myCurve);
+       aCurveOnSurfaceArray.SetValue(
+         anI,
+-        aNbThreads > 1 ? theCurveOnSurface->ShallowCopy()
+-                       : static_cast<const occ::handle<Adaptor3d_Curve>&>(theCurveOnSurface));
++        aLauncher ? theCurveOnSurface->ShallowCopy()
++                  : static_cast<const occ::handle<Adaptor3d_Curve>&>(theCurveOnSurface));
+     }
+     GeomLib_CheckCurveOnSurface_Local aComp(aCurveArray,
+                                             aCurveOnSurfaceArray,
+                                             anIntervals,
+                                             anEpsilonRange,
+                                             aNbParticles);
+-    if (aNbThreads > 1)
++    if (aLauncher)
+     {
+-      const occ::handle<OSD_ThreadPool>& aThreadPool = OSD_ThreadPool::DefaultPool();
+-      OSD_ThreadPool::Launcher           aLauncher(*aThreadPool, aNbThreads);
+-      aLauncher.Perform(anIntervals.Lower(), anIntervals.Upper(), aComp);
++      aLauncher->Perform(anIntervals.Lower(), anIntervals.Upper(), aComp);
+     }
+     else
+     {
+@@ -560,203 +565,115 @@ void GeomLib_CheckCurveOnSurface::Perform(
+ 
+ //=================================================================================================
+ 
+-int FillSubIntervals(const occ::handle<Adaptor3d_Curve>&   theCurve3d,
+-                     const occ::handle<Adaptor2d_Curve2d>& theCurve2d,
+-                     const double                          theFirst,
+-                     const double                          theLast,
+-                     int&                                  theNbParticles,
+-                     NCollection_Array1<double>* const     theSubIntervals)
++namespace
+ {
+-  const int                        aMaxKnots     = 101;
+-  const double                     anArrTempC[2] = {theFirst, theLast};
+-  const NCollection_Array1<double> anArrTemp(anArrTempC[0], 1, 2);
++constexpr int THE_MAX_KNOT_SAMPLES = 101;
+ 
+-  theNbParticles = 3;
+-  occ::handle<Geom2d_BSplineCurve> aBS2DCurv;
+-  occ::handle<Geom_BSplineCurve>   aBS3DCurv;
+-  bool                             isTrimmed3D = false, isTrimmed2D = false;
+-
+-  //
+-  if (theCurve3d->GetType() == GeomAbs_BSplineCurve)
++template <class BSpline>
++const NCollection_Array1<double>& CurveKnotsOrSamples(
++  const occ::handle<BSpline>& theCurve,
++  const NCollection_Array1<double>& theEndpoints,
++  NCollection_Array1<double>& theSamples)
++{
++  if (theCurve.IsNull())
+   {
+-    aBS3DCurv = theCurve3d->BSpline();
++    return theEndpoints;
+   }
+-  if (theCurve2d->GetType() == GeomAbs_BSplineCurve)
++  if (theCurve->NbKnots() <= THE_MAX_KNOT_SAMPLES
++      || theCurve->LastUKnotIndex() - theCurve->FirstUKnotIndex() + 1 <= THE_MAX_KNOT_SAMPLES)
+   {
+-    aBS2DCurv = theCurve2d->BSpline();
++    return theCurve->Knots();
+   }
+ 
+-  occ::handle<NCollection_HArray1<double>> anArrKnots3D, anArrKnots2D;
+-
+-  if (!aBS3DCurv.IsNull())
+-  {
+-    if (aBS3DCurv->NbKnots() <= aMaxKnots)
+-    {
+-      anArrKnots3D = new NCollection_HArray1<double>(aBS3DCurv->Knots());
+-    }
+-    else
+-    {
+-      int KnotCount;
+-      if (isTrimmed3D)
+-      {
+-        int i;
+-        KnotCount                                = 0;
+-        const NCollection_Array1<double>& aKnots = aBS3DCurv->Knots();
+-        for (i = aBS3DCurv->FirstUKnotIndex(); i <= aBS3DCurv->LastUKnotIndex(); ++i)
+-        {
+-          if (aKnots(i) > theFirst && aKnots(i) < theLast)
+-          {
+-            ++KnotCount;
+-          }
+-        }
+-        KnotCount += 2;
+-      }
+-      else
+-      {
+-        KnotCount = aBS3DCurv->LastUKnotIndex() - aBS3DCurv->FirstUKnotIndex() + 1;
+-      }
+-      if (KnotCount <= aMaxKnots)
+-      {
+-        anArrKnots3D = new NCollection_HArray1<double>(aBS3DCurv->Knots());
+-      }
+-      else
+-      {
+-        anArrKnots3D = new NCollection_HArray1<double>(1, aMaxKnots);
+-        anArrKnots3D->SetValue(1, theFirst);
+-        anArrKnots3D->SetValue(aMaxKnots, theLast);
+-        int    i;
+-        double dt = (theLast - theFirst) / (aMaxKnots - 1);
+-        double t  = theFirst + dt;
+-        for (i = 2; i < aMaxKnots; ++i, t += dt)
+-        {
+-          anArrKnots3D->SetValue(i, t);
+-        }
+-      }
+-    }
+-  }
+-  else
++  theSamples.ChangeFirst() = theEndpoints.First();
++  theSamples.ChangeLast()  = theEndpoints.Last();
++  const double aStep = (theEndpoints.Last() - theEndpoints.First()) / (THE_MAX_KNOT_SAMPLES - 1);
++  double aParameter = theEndpoints.First() + aStep;
++  for (int i = 2; i < THE_MAX_KNOT_SAMPLES; ++i, aParameter += aStep)
+   {
+-    anArrKnots3D = new NCollection_HArray1<double>(anArrTemp);
++    theSamples.ChangeValue(i) = aParameter;
+   }
+-  if (!aBS2DCurv.IsNull())
++  return theSamples;
++}
++} // namespace
++
++//=================================================================================================
++
++bool FillSubIntervals(const occ::handle<Adaptor3d_Curve>&   theCurve3d,
++                      const occ::handle<Adaptor2d_Curve2d>& theCurve2d,
++                      const double                          theFirst,
++                      const double                          theLast,
++                      int&                                  theNbParticles,
++                      std::vector<double>&                  theSubIntervals)
++{
++  theNbParticles = 3;
++  occ::handle<Geom_BSplineCurve> aBS3d;
++  occ::handle<Geom2d_BSplineCurve> aBS2d;
++  if (theCurve3d->GetType() == GeomAbs_BSplineCurve)
+   {
+-    if (aBS2DCurv->NbKnots() <= aMaxKnots)
+-    {
+-      anArrKnots2D = new NCollection_HArray1<double>(aBS2DCurv->Knots());
+-    }
+-    else
+-    {
+-      int KnotCount;
+-      if (isTrimmed2D)
+-      {
+-        int i;
+-        KnotCount                                = 0;
+-        const NCollection_Array1<double>& aKnots = aBS2DCurv->Knots();
+-        for (i = aBS2DCurv->FirstUKnotIndex(); i <= aBS2DCurv->LastUKnotIndex(); ++i)
+-        {
+-          if (aKnots(i) > theFirst && aKnots(i) < theLast)
+-          {
+-            ++KnotCount;
+-          }
+-        }
+-        KnotCount += 2;
+-      }
+-      else
+-      {
+-        KnotCount = aBS2DCurv->LastUKnotIndex() - aBS2DCurv->FirstUKnotIndex() + 1;
+-      }
+-      if (KnotCount <= aMaxKnots)
+-      {
+-        anArrKnots2D = new NCollection_HArray1<double>(aBS2DCurv->Knots());
+-      }
+-      else
+-      {
+-        anArrKnots2D = new NCollection_HArray1<double>(1, aMaxKnots);
+-        anArrKnots2D->SetValue(1, theFirst);
+-        anArrKnots2D->SetValue(aMaxKnots, theLast);
+-        int    i;
+-        double dt = (theLast - theFirst) / (aMaxKnots - 1);
+-        double t  = theFirst + dt;
+-        for (i = 2; i < aMaxKnots; ++i, t += dt)
+-        {
+-          anArrKnots2D->SetValue(i, t);
+-        }
+-      }
+-    }
++    aBS3d = theCurve3d->BSpline();
+   }
+-  else
++  if (theCurve2d->GetType() == GeomAbs_BSplineCurve)
+   {
+-    anArrKnots2D = new NCollection_HArray1<double>(anArrTemp);
++    aBS2d = theCurve2d->BSpline();
+   }
+ 
+-  int aNbSubIntervals = 1;
++  // Use the original knot arrays directly and allocate sampled knots only
++  // in these local buffers when the original sampling rule selects them.
++  const double anEndpointValues[2] = {theFirst, theLast};
++  const NCollection_Array1<double> anEndpoints(anEndpointValues[0], 1, 2);
++  std::array<double, THE_MAX_KNOT_SAMPLES> aBuffer3d, aBuffer2d;
++  NCollection_Array1<double> aSamples3d(aBuffer3d.front(), 1, THE_MAX_KNOT_SAMPLES);
++  NCollection_Array1<double> aSamples2d(aBuffer2d.front(), 1, THE_MAX_KNOT_SAMPLES);
++  const NCollection_Array1<double>& aKnots3d =
++    CurveKnotsOrSamples(aBS3d, anEndpoints, aSamples3d);
++  const NCollection_Array1<double>& aKnots2d =
++    CurveKnotsOrSamples(aBS2d, anEndpoints, aSamples2d);
+ 
+   try
+   {
+     OCC_CATCH_SIGNALS
+-    const int anIndMax3D = anArrKnots3D->Upper(), anIndMax2D = anArrKnots2D->Upper();
+-
+-    int anIndex3D = anArrKnots3D->Lower(), anIndex2D = anArrKnots2D->Lower();
+-
+-    if (theSubIntervals)
+-    {
+-      theSubIntervals->ChangeValue(aNbSubIntervals) = theFirst;
+-    }
+-
+-    while ((anIndex3D <= anIndMax3D) && (anIndex2D <= anIndMax2D))
+-    {
+-      const double aVal3D = anArrKnots3D->Value(anIndex3D), aVal2D = anArrKnots2D->Value(anIndex2D);
+-      const double aDelta = aVal3D - aVal2D;
+-
++    theSubIntervals.reserve(std::min(aKnots3d.Length() + aKnots2d.Length(),
++                                    2 * THE_MAX_KNOT_SAMPLES));
++    theSubIntervals.push_back(theFirst);
++    int anIndex3d = aKnots3d.Lower(), anIndex2d = aKnots2d.Lower();
++    while (anIndex3d <= aKnots3d.Upper() && anIndex2d <= aKnots2d.Upper())
++    {
++      const double aValue3d = aKnots3d.Value(anIndex3d);
++      const double aValue2d = aKnots2d.Value(anIndex2d);
++      const double aDelta = aValue3d - aValue2d;
+       if (aDelta < Precision::PConfusion())
+-      { // aVal3D <= aVal2D
+-        if ((aVal3D > theFirst) && (aVal3D < theLast))
++      {
++        if (aValue3d > theFirst && aValue3d < theLast)
+         {
+-          aNbSubIntervals++;
+-
+-          if (theSubIntervals)
+-          {
+-            theSubIntervals->ChangeValue(aNbSubIntervals) = aVal3D;
+-          }
++          theSubIntervals.push_back(aValue3d);
+         }
+-
+-        anIndex3D++;
+-
++        ++anIndex3d;
+         if (-aDelta < Precision::PConfusion())
+-        { // aVal3D == aVal2D
+-          anIndex2D++;
++        {
++          ++anIndex2d;
+         }
+       }
+       else
+-      { // aVal2D < aVal3D
+-        if ((aVal2D > theFirst) && (aVal2D < theLast))
++      {
++        if (aValue2d > theFirst && aValue2d < theLast)
+         {
+-          aNbSubIntervals++;
+-
+-          if (theSubIntervals)
+-          {
+-            theSubIntervals->ChangeValue(aNbSubIntervals) = aVal2D;
+-          }
++          theSubIntervals.push_back(aValue2d);
+         }
+-
+-        anIndex2D++;
++        ++anIndex2d;
+       }
+     }
++    theSubIntervals.push_back(theLast);
+ 
+-    if (theSubIntervals)
+-    {
+-      theSubIntervals->ChangeValue(aNbSubIntervals + 1) = theLast;
+-    }
+-
+-    if (!aBS3DCurv.IsNull())
++    if (!aBS3d.IsNull())
+     {
+-      theNbParticles = std::max(theNbParticles, aBS3DCurv->Degree());
++      theNbParticles = std::max(theNbParticles, aBS3d->Degree());
+     }
+-
+-    if (!aBS2DCurv.IsNull())
++    if (!aBS2d.IsNull())
+     {
+-      theNbParticles = std::max(theNbParticles, aBS2DCurv->Degree());
++      theNbParticles = std::max(theNbParticles, aBS2d->Degree());
+     }
++    return true;
+   }
+   catch (Standard_Failure const&)
+   {
+@@ -765,11 +682,8 @@ int FillSubIntervals(const occ::handle<Adaptor3d_Curve>&   theCurve3d,
+                  "FillSubIntervals(): Incorrect filling!"
+               << std::endl;
+ #endif
+-
+-    aNbSubIntervals = 0;
++    return false;
+   }
+-
+-  return aNbSubIntervals;
+ }
+ 
+ //=================================================================================================
