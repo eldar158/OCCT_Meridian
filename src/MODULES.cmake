@@ -6,5 +6,4 @@ set(OCCT_LIST_OF_MODULES
   Visualization
   ApplicationFramework
   DataExchange
-  Draw
 )

@@ -3,6 +3,17 @@ cmake_minimum_required (VERSION 3.10 FATAL_ERROR)
 # Define OCCT root directory as a cache variable - works for both standalone and subproject builds
 set(OCCT_ROOT_DIR ${CMAKE_CURRENT_SOURCE_DIR} CACHE PATH "Root directory of OCCT project" FORCE)
 
+# This distribution contains the libraries used by FreeCAD.
+set(BUILD_MODULE_Draw OFF)
+set(MERIDIAN_OCCT_REVISION "")
+if(EXISTS "${OCCT_ROOT_DIR}/.git")
+  find_package(Git REQUIRED)
+  execute_process(COMMAND "${GIT_EXECUTABLE}" rev-parse --verify HEAD
+                  WORKING_DIRECTORY "${OCCT_ROOT_DIR}"
+                  OUTPUT_VARIABLE MERIDIAN_OCCT_REVISION
+                  OUTPUT_STRIP_TRAILING_WHITESPACE)
+endif()
+
 if (NOT DEFINED BUILD_USE_VCPKG)
   set (BUILD_USE_VCPKG OFF CACHE BOOL "Use vcpkg for 3rdparty libraries.")
   if (CMAKE_TOOLCHAIN_FILE MATCHES "vcpkg.cmake")
@@ -381,7 +392,7 @@ set (USE_FREETYPE  ON  CACHE BOOL "${USE_FREETYPE_DESCR}")
 set (USE_FREEIMAGE OFF CACHE BOOL "${USE_FREEIMAGE_DESCR}")
 set (USE_FFMPEG    OFF CACHE BOOL "${USE_FFMPEG_DESCR}")
 set (USE_OPENVR    OFF CACHE BOOL "${USE_OPENVR_DESCR}")
-set (USE_RAPIDJSON OFF CACHE BOOL "${USE_RAPIDJSON_DESCR}")
+set (USE_RAPIDJSON ON CACHE BOOL "${USE_RAPIDJSON_DESCR}")
 set (USE_DRACO     OFF CACHE BOOL "${USE_DRACO_DESCR}")
 set (USE_TBB       OFF CACHE BOOL "${USE_TBB_DESCR}")
 set (USE_EIGEN     OFF CACHE BOOL "${USE_EIGEN_DESCR}")
